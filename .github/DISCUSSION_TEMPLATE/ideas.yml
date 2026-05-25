@@ -1,0 +1,19 @@
+labels: ['idea']
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What's the idea in one or two sentences?
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: Flesh it out — who is this for, how might it work, what problem does it solve?
+  - type: textarea
+    id: references
+    attributes:
+      label: References
+      description: Links, sketches, similar tools, prior art.

@@ -1,0 +1,38 @@
+name: Feature Request
+description: Propose a new feature or enhancement
+title: 'feat: '
+labels: ['enhancement', 'needs triage']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Ideas welcome! Tell us what you'd like Chirone to do.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or motivation
+      description: What gap or frustration does this feature address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How could Chirone solve this? Describe the UX or API you'd want.
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workarounds or alternative approaches you've tried.
+
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope
+      options:
+        - label: This is about the web UI (Svelte frontend)
+        - label: This is about the Go collaboration server
+        - label: This is about the binary / deployment

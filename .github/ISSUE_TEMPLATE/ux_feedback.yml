@@ -1,0 +1,36 @@
+name: UX Feedback
+description: Share feedback about the UI/UX — what feels great, what feels off
+title: 'ux: '
+labels: ['ux', 'needs triage']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Chirone is a creative tool — how it *feels* matters as much as what it does.
+
+  - type: textarea
+    id: context
+    attributes:
+      label: What were you doing?
+      description: Which page, tool, or workflow were you in?
+    validations:
+      required: true
+
+  - type: textarea
+    id: experience
+    attributes:
+      label: What felt right? What felt wrong?
+      description: Be specific — layout, interactions, labels, speed, discoverability.
+
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: How could it improve?
+      description: Ideas for making it more intuitive, expressive, or pleasant.
+
+  - type: input
+    id: background
+    attributes:
+      label: Your background
+      description: Optional — are you a type designer, developer, curious explorer?
+      placeholder: e.g. type design student, frontend developer

@@ -2,6 +2,9 @@
 
 Font design playground with a Svelte web UI embedded inside a single Go binary.
 
+[![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](./LICENSE)
+[![Contributor Covenant](https://img.shields.io/badge/Contributor%20Covenant-2.1-4baaaa.svg)](./CODE_OF_CONDUCT.md)
+
 ## Install
 
 ### Linux/macOS with curl | tar
@@ -55,9 +58,25 @@ go install github.com/sssuperio/chirone@latest
 ## Local development
 
 ```bash
-pnpm install
-pnpm run dev -- --open
+bun install
+bun run dev -- --open
 ```
+
+### Development commands
+
+| Command                 | What it does                            |
+| ----------------------- | --------------------------------------- |
+| `bun run dev`           | Start Vite dev server                   |
+| `bun run build`         | Build embedded web app                  |
+| `bun run test`          | Run unit + integration tests            |
+| `bun run lint`          | Format check + ESLint                   |
+| `bun run format`        | Format with Prettier                    |
+| `go run .`              | Start Go collaboration server           |
+| `go build -o chirone .` | Build standalone binary                 |
+| `go test ./...`         | Run Go tests                            |
+| `task ci`               | Run full local CI (check + lint + test) |
+
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for details.
 
 ## Realtime collaboration (SSE + Go)
 
@@ -263,3 +282,30 @@ Version endpoint:
 docker tag chirone:latest ghcr.io/<owner>/chirone:latest
 docker push ghcr.io/<owner>/chirone:latest
 ```
+
+## Origins and Attribution
+
+Chirone builds upon ideas explored in **GTL** ("Generatore Tipografico di
+Libertà") and **GTL-web**, extending them toward a modern, modular, and
+compositional typography environment.
+
+GTL was created by **Giovanni Abbatepaolo / bbtgnn** as an experimental
+generative typography project within the La Scuola Open Source / XYZ context.
+GTL-web brought those ideas to the browser.
+
+Chirone reinterprets and modernizes these concepts with a Svelte-based
+reactive UI, real-time collaboration via SSE/Go, and single-binary deployment.
+It is an evolution and departure — a modernized continuation in a different
+technical direction.
+
+See [AUTHORS.md](./AUTHORS.md) and [CREDITS.md](./CREDITS.md) for details.
+
+## Contributing and Community
+
+- **Contributing**: See [CONTRIBUTING.md](./CONTRIBUTING.md) for setup,
+  workflow, and commit conventions.
+- **Questions**: [GitHub Discussions](https://github.com/sssuperio/chirone/discussions)
+- **Bug reports and features**: [GitHub Issues](https://github.com/sssuperio/chirone/issues)
+- **Security**: [SECURITY.md](./SECURITY.md)
+- **Code of Conduct**: [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md)
+- **Roadmap**: [ROADMAP.md](./ROADMAP.md)

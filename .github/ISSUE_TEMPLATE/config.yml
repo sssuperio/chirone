@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 💬 GitHub Discussions
+    url: https://github.com/sssuperio/chirone/discussions
+    about: Ask questions, share ideas, or show your work before opening an issue.
+  - name: 🔒 Security vulnerability
+    url: https://github.com/sssuperio/chirone/security/advisories
+    about: Report a security vulnerability privately.
