@@ -3,119 +3,128 @@
 ## Our Pledge
 
 We as members, contributors, and leaders pledge to make participation in our
-community a harassment-free experience for everyone, regardless of age, body
-size, visible or invisible disability, ethnicity, sex characteristics, gender
-identity and expression, level of experience, education, socio-economic status,
-nationality, personal appearance, race, religion, or sexual identity and
-orientation.
+community a welcoming, safe, and equitable experience for everyone, regardless
+of race, ethnicity, caste, color, age, personal appearance, body size,
+neurodiversity, visible or invisible disability, sex or gender, gender identity
+and expression, sexual orientation, language, philosophy, religion, national
+origin, socio-economic position, education level, or other similar status.
 
-We pledge to act and interact in ways that contribute to an open, welcoming,
-diverse, inclusive, and healthy community.
+All community members are entitled to participate in good faith so long as they
+follow this Covenant with regards to their behavior in all community spaces.
 
-## Our Standards
+## Encouraged Behaviors
 
-Examples of behavior that contributes to a positive environment:
+We encourage the following behaviors in our community:
 
-- Demonstrating empathy and kindness toward other people
-- Being respectful of differing opinions, viewpoints, and experiences
-- Giving and gracefully accepting constructive feedback
-- Accepting responsibility and apologizing to those affected by our mistakes,
-  and learning from the experience
-- Focusing on what is best not just for us as individuals, but for the
-  overall community
+- Respecting the purpose of the community, its activities, and its means of
+  gathering.
+- Engaging with other community members kindly and honestly.
+- Respecting differing opinions, viewpoints, and experiences.
+- Taking responsibility for our actions and contributions to the community.
+- Giving and gracefully accepting constructive feedback.
+- Committing to repairing harm when it occurs.
+- Behaving in ways that promote and sustain the well-being of the community.
 
-Examples of unacceptable behavior:
+## Restricted Behaviors
 
-- The use of sexualized language or imagery, and sexual attention or advances
-  of any kind
-- Trolling, insulting or derogatory comments, and personal or political attacks
-- Public or private harassment
-- Publishing others' private information, such as a physical or email address,
-  without their explicit permission
-- Other conduct which could reasonably be considered inappropriate in a
-  professional setting
+The following behaviors are not tolerated:
 
-## Enforcement Responsibilities
+- **Harassment**: any behavior that violates an expressed boundary, or that is
+  persisted with after a request to stop.
+- **Character attacks**: insulting, demeaning, or pejorative comments.
+- **Stereotyping or discrimination**: characterizing anyone based on immutable
+  traits.
+- **Sexualization**: sexually suggestive or inappropriately intimate behavior
+  within the context of community spaces.
+- **Violating confidentiality**: sharing private information without explicit
+  permission.
+- **Endangerment**: threatening or encouraging violence of any kind, or other
+  behavior that threatens the well-being of our community.
 
-Community leaders are responsible for clarifying and enforcing our standards of
-acceptable behavior and will take appropriate and fair corrective action in
-response to any behavior that they deem inappropriate, threatening, offensive,
-or harmful.
+Additionally, the following behaviors are restricted:
 
-Community leaders have the right and responsibility to remove, edit, or reject
-comments, commits, code, wiki edits, issues, and other contributions that are
-not aligned to this Code of Conduct, and will communicate reasons for moderation
-decisions when appropriate.
+- **Misleading identity**: impersonating another community member or otherwise
+  evading accountability.
+- **Failing to credit sources**: not properly attributing content contributed
+  by other people.
+- **Promotional materials**: marketing or other commercial content that does
+  not match the purpose of the community space.
+- **Irresponsible communication**: posting content that includes or links to
+  restricted behaviors.
 
-## Scope
+## Reporting an Issue
 
-This Code of Conduct applies within all community spaces, and also applies when
-an individual is officially representing the community in public spaces.
-Examples of representing our community include using an official e-mail address,
-posting via an official social media account, or acting as an appointed
-representative at an online or offline event.
-
-## Enforcement
+Not every conflict is a violation of this Code of Conduct. Tensions can occur
+even when community members collaborate in good faith.
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
 reported to the community leaders responsible for enforcement at
 [TODO: add contact email].
-All complaints will be reviewed and investigated promptly and fairly.
 
-All community leaders are obligated to respect the privacy and security of the
-reporter of any incident.
+Community Moderators investigate reports by reviewing messages, logs,
+recordings, and interviewing witnesses when appropriate. They prioritize
+transparency while also emphasizing safety and confidentiality. Enforcement
+actions are discussed privately with the involved parties, though
+community-wide communication may be part of a mutually agreed resolution.
 
-## Enforcement Guidelines
+## Addressing and Repairing Harm
 
 Community leaders will follow these Community Impact Guidelines in determining
-the consequences for any action they deem in violation of this Code of Conduct:
+the consequences for any action they deem in violation of this Code of Conduct.
+This ladder does not limit moderator discretion; community leaders may act in
+the best interests of the community.
 
-### 1. Correction
+### 1. Warning
 
-**Community Impact**: Use of inappropriate language or other behavior deemed
-unprofessional or unwelcome in the community.
+**Community Impact**: A single or series of violations.
 
 **Consequence**: A private, written warning from community leaders, providing
-clarity around the nature of the violation and an explanation of why the
-behavior was inappropriate. A public apology may be requested.
+clarity around the nature of the violation and why the behavior was
+inappropriate.
 
-### 2. Warning
+**Repair**: A written apology, acknowledging responsibility, and seeking
+clarification.
 
-**Community Impact**: A violation through a single incident or series of
-actions.
+### 2. Temporarily Limited Activities
 
-**Consequence**: A warning with consequences for continued behavior. No
-interaction with the people involved, including unsolicited interaction with
-those enforcing the Code of Conduct, for a specified period of time. This
-includes avoiding interactions in community spaces as well as external channels
-like social media. Violating these terms may lead to a temporary or permanent
-ban.
+**Community Impact**: Repeated violations or a first serious offense.
 
-### 3. Temporary Ban
+**Consequence**: A private warning with a time-limited cooldown period tied to
+specific channels or interactions.
 
-**Community Impact**: A serious violation of community standards, including
-sustained inappropriate behavior.
+**Repair**: A written apology and thoughtful re-entry.
 
-**Consequence**: A temporary ban from any sort of interaction or public
-communication with the community for a specified period of time. No public or
-private interaction with the people involved, including unsolicited interaction
-with those enforcing the Code of Conduct, is allowed during this period.
-Violating these terms may lead to a permanent ban.
+### 3. Temporary Suspension
+
+**Community Impact**: A pattern of violations or a single serious offense.
+
+**Consequence**: A private written warning with conditions for return and time
+for reflection. No interaction with the people involved, including unsolicited
+interaction with those enforcing the Code of Conduct, for a specified period.
+
+**Repair**: Respecting the suspension and meeting the conditions for return.
 
 ### 4. Permanent Ban
 
-**Community Impact**: Demonstrating a pattern of violation of community
-standards, including sustained inappropriate behavior, harassment of an
-individual, or aggression toward or disparagement of classes of individuals.
+**Community Impact**: Repeated unresolved violations or an offense so serious
+there is no way to keep the community safe with that person present.
 
 **Consequence**: A permanent ban from any sort of public interaction within
-the community.
+the community. Rarely used and requires strong reasoning.
+
+## Scope
+
+This Code of Conduct applies within all community spaces, and also applies when
+an individual is officially representing the community in public or other
+spaces. Examples of representing our community include using an official e-mail
+address, posting via an official social media account, or acting as an
+appointed representative at an online or offline event.
 
 ## Attribution
 
 This Code of Conduct is adapted from the [Contributor Covenant][homepage],
-version 2.1, available at
-[https://www.contributor-covenant.org/version/2/1/code_of_conduct.html][v2.1].
+version 3.0, available at
+[https://www.contributor-covenant.org/version/3/0/][v3.0].
 
 Community Impact Guidelines were inspired by
 [Mozilla's code of conduct enforcement ladder][Mozilla CoC].
@@ -125,7 +134,7 @@ For answers to common questions about this code of conduct, see the FAQ at
 [https://www.contributor-covenant.org/translations][translations].
 
 [homepage]: https://www.contributor-covenant.org
-[v2.1]: https://www.contributor-covenant.org/version/2/1/code_of_conduct.html
-[Mozilla CoC]: https://github.com/mozilla/diversity
+[v3.0]: https://www.contributor-covenant.org/version/3/0/
+[Mozilla CoC]: https://github.com/mozilla/inclusion
 [FAQ]: https://www.contributor-covenant.org/faq
 [translations]: https://www.contributor-covenant.org/translations
