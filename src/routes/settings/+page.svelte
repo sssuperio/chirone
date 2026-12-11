@@ -23,6 +23,7 @@
 	import Tooltip from '$lib/ui/tooltip.svelte';
 	import { Modal } from 'flowbite-svelte';
 	import { currentSyntaxId } from '../syntax/+page.svelte';
+	import ProjectPicker from '$lib/partials/projectPicker.svelte';
 
 	/**
 	 * Clear project
@@ -185,26 +186,29 @@
 		</div>
 	{/if}
 
-	<div class="space-y-2">
-		<p class="font-mono">Progetto sync</p>
-		<p class="font-mono text-sm text-slate-600">
-			Usa solo lettere, numeri, `_` e `-`. Cambiando progetto, la sync passa subito al nuovo
-			namespace.
-		</p>
-		<div class="flex items-center gap-2">
-			<input
-				class="w-full max-w-md border border-slate-400 px-3 py-2"
-				placeholder="default"
-				bind:value={projectNameInput}
-			/>
-			<Button disabled={!canApplyProjectName} on:click={applyProjectName}>Applica progetto</Button>
-		</div>
-		{#if !isProjectNameValid}
-			<p class="font-mono text-xs text-rose-700">
-				Nome non valido. Caratteri ammessi: `a-z A-Z 0-9 _ -`.
+	{#if !$collabConfig.enabled}
+		<div class="space-y-2">
+			<p class="font-mono">Progetto sync</p>
+			<p class="font-mono text-sm text-slate-600">
+				Usa solo lettere, numeri, `_` e `-`. Cambiando progetto, la sync passa subito al nuovo
+				namespace.
 			</p>
-		{/if}
-	</div>
+			<div class="flex items-center gap-2">
+				<input
+					class="w-full max-w-md border border-slate-400 px-3 py-2"
+					placeholder="default"
+					bind:value={projectNameInput}
+				/>
+				<Button disabled={!canApplyProjectName} on:click={applyProjectName}>Applica progetto</Button
+				>
+			</div>
+			{#if !isProjectNameValid}
+				<p class="font-mono text-xs text-rose-700">
+					Nome non valido. Caratteri ammessi: `a-z A-Z 0-9 _ -`.
+				</p>
+			{/if}
+		</div>
+	{/if}
 
 	<div class="space-y-3">
 		<p class="font-mono">Metadata font (download OTF)</p>
@@ -343,6 +347,15 @@
 			</div>
 		</Tooltip>
 	</div>
+
+	{#if $collabConfig.enabled}
+		<div class="space-y-3 border-t border-slate-200 pt-6">
+			<p class="font-mono">Progetti sul server</p>
+			{#key $collabConfig.base}
+				<ProjectPicker />
+			{/key}
+		</div>
+	{/if}
 </div>
 
 <Modal

@@ -1,9 +1,19 @@
 import { get, writable } from 'svelte/store';
 import { env } from '$env/dynamic/public';
-import { glyphs, metrics, selectedGlyph, syntaxes } from '$lib/stores';
-import type { FontMetrics } from '$lib/GTL/metrics';
+import {
+	glyphs,
+	metrics,
+	selectedGlyph,
+	syntaxes,
+	activeFontId,
+	fontDefinitions,
+	metricsPresets,
+	metadataPresets,
+	fontMetadata
+} from '$lib/stores';
+import type { FontMetadata, FontMetrics } from '$lib/GTL/metrics';
 import { normalizeFontMetrics } from '$lib/GTL/metrics';
-import type { GlyphInput, Syntax } from '$lib/types';
+import type { FontDefinition, GlyphInput, MetadataPreset, MetricsPreset, Syntax } from '$lib/types';
 
 declare global {
 	interface Window {
@@ -17,6 +27,10 @@ type FontProjectSnapshot = {
 	glyphs: Array<GlyphInput>;
 	syntaxes: Array<Syntax>;
 	metrics: FontMetrics;
+	metadata?: FontMetadata;
+	metricsPresets?: Array<MetricsPreset>;
+	metadataPresets?: Array<MetadataPreset>;
+	fonts?: Array<FontDefinition>;
 };
 
 type ProjectDocument = FontProjectSnapshot & {
@@ -29,6 +43,10 @@ type ProjectResponse = ProjectDocument & {
 	glyphVersions?: Record<string, number>;
 	syntaxVersions?: Record<string, number>;
 	metricsVersion?: number;
+	metadataVersion?: number;
+	metricsPresetsVersions?: Record<string, number>;
+	metadataPresetsVersions?: Record<string, number>;
+	fontsVersions?: Record<string, number>;
 };
 
 type ProjectVersionResponse = {
@@ -49,9 +67,8 @@ type EntitySyncResponse = {
 };
 
 type EntityEvent = {
-	type: string;
 	clientId?: string;
-	entity: 'glyph' | 'syntax' | 'metrics';
+	entity: 'glyph' | 'syntax' | 'metrics' | 'metadata' | 'font';
 	entityId?: string;
 	entityVersion: number;
 	entityDeleted: boolean;
@@ -90,9 +107,12 @@ const syncAPIBaseStorageKey = 'chirone-sync-api-base';
 const syncProjectStorageKey = 'chirone-sync-project';
 const legacyCollabServerStorageKey = 'chirone-collab-server';
 const legacyCollabProjectStorageKey = 'chirone-collab-project';
+const projectPasswordHeader = 'X-Chirone-Password';
+const sessionProjectPasswords = new Map<string, string>();
 let activeCollabServer = loadCollabServer(collabServerDefault);
 let activeCollabProject = loadCollabProject(collabProjectDefault);
 let runtimeStop: (() => void) | null = null;
+let activeSyncFullSnapshot: (() => Promise<void>) | null = null;
 
 const initialStatus = buildInitialStatus(activeCollabProject);
 
@@ -101,6 +121,11 @@ export const collabConfig = writable<CollabConfig>(currentCollabConfig());
 export const appVersion = writable<string>('loading');
 export const collabServerSHA = writable<string>(currentCollabConfig().enabled ? 'loading' : 'n/a');
 export const canOverrideCollabServer = collabServerOverrideAllowed;
+
+export function syncProjectNow(): Promise<void> {
+	if (activeSyncFullSnapshot) return activeSyncFullSnapshot();
+	return Promise.resolve();
+}
 
 let singletonStop: (() => void) | null = null;
 
@@ -274,6 +299,41 @@ function coerceMetrics(input: unknown): FontMetrics | null {
 	} catch {
 		return null;
 	}
+	}
+
+function coerceFontMetadata(input: unknown): FontMetadata | null {
+	if (!isObjectRecord(input)) return null;
+	return input as FontMetadata;
+}
+
+function coerceMetadataPresets(input: unknown): Array<MetadataPreset> | undefined {
+	if (!Array.isArray(input)) return undefined;
+	const out: Array<MetadataPreset> = [];
+	for (const item of input) {
+		if (!isObjectRecord(item)) return undefined;
+		out.push(item as MetadataPreset);
+	}
+	return out;
+}
+
+function coerceMetricsPresets(input: unknown): Array<MetricsPreset> | undefined {
+	if (!Array.isArray(input)) return undefined;
+	const out: Array<MetricsPreset> = [];
+	for (const item of input) {
+		if (!isObjectRecord(item)) return undefined;
+		out.push(item as MetricsPreset);
+	}
+	return out;
+}
+
+function coerceFontDefinitions(input: unknown): Array<FontDefinition> | undefined {
+	if (!Array.isArray(input)) return undefined;
+	const out: Array<FontDefinition> = [];
+	for (const item of input) {
+		if (!isObjectRecord(item) || typeof item.id !== 'string') return undefined;
+		out.push(item as FontDefinition);
+	}
+	return out;
 }
 
 function coerceGlyph(input: unknown): GlyphInput | null {
@@ -315,10 +375,19 @@ function coerceSnapshot(input: unknown): FontProjectSnapshot | null {
 		parsedSyntaxes.push(syntax);
 	}
 
+	const metadata = coerceFontMetadata(input.metadata);
+	const parsedMetadataPresets = coerceMetadataPresets(input.metadataPresets);
+	const parsedMetricsPresets = coerceMetricsPresets(input.metricsPresets);
+	const parsedFonts = coerceFontDefinitions(input.fonts);
+
 	return {
 		glyphs: parsedGlyphs,
 		syntaxes: parsedSyntaxes,
-		metrics: metricMap
+		metrics: metricMap,
+		metadata: metadata ?? undefined,
+		metadataPresets: parsedMetadataPresets,
+		metricsPresets: parsedMetricsPresets,
+		fonts: parsedFonts
 	};
 }
 
@@ -354,7 +423,12 @@ function coerceProjectResponse(input: unknown): ProjectResponse | null {
 		metricsVersion:
 			typeof input.metricsVersion === 'number' && Number.isFinite(input.metricsVersion)
 				? Math.max(0, Math.trunc(input.metricsVersion))
-				: 0
+				: 0,
+		metadataVersion:
+			typeof input.metadataVersion === 'number' && Number.isFinite(input.metadataVersion)
+				? Math.max(0, Math.trunc(input.metadataVersion))
+				: 0,
+		fontsVersions: coerceVersionMap(input.fontsVersions)
 	};
 }
 
@@ -400,9 +474,15 @@ function coerceEntitySyncResponse(input: unknown): EntitySyncResponse | null {
 
 function coerceEntityEvent(input: unknown): EntityEvent | null {
 	if (!isObjectRecord(input)) return null;
-	const type = typeof input.type === 'string' ? input.type : '';
 	const entity = input.entity;
-	if (entity !== 'glyph' && entity !== 'syntax' && entity !== 'metrics') return null;
+	if (
+		entity !== 'glyph' &&
+		entity !== 'syntax' &&
+		entity !== 'metrics' &&
+		entity !== 'metadata' &&
+		entity !== 'font'
+	)
+		return null;
 	if (typeof input.entityVersion !== 'number' || !Number.isFinite(input.entityVersion)) return null;
 
 	const entityId = typeof input.entityId === 'string' ? input.entityId : undefined;
@@ -411,7 +491,6 @@ function coerceEntityEvent(input: unknown): EntityEvent | null {
 		typeof input.version === 'number' && Number.isFinite(input.version) ? input.version : 0;
 
 	return {
-		type,
 		clientId,
 		entity,
 		entityId,
@@ -492,9 +571,13 @@ export function setCollabServer(nextServerRaw: string): string {
 	return nextServer;
 }
 
-export function setCollabProject(nextProjectRaw: string): string {
+export function setCollabProject(nextProjectRaw: string, password?: string): string {
 	const nextProject = sanitizeProjectID(nextProjectRaw.trim() || 'default');
-	if (nextProject === activeCollabProject) return nextProject;
+	if (password !== undefined) {
+		storeProjectPassword(currentCollabConfig().base, nextProject, password);
+	} else if (nextProject === activeCollabProject) {
+		return nextProject;
+	}
 
 	activeCollabProject = nextProject;
 	persistCollabProject(activeCollabProject);
@@ -524,14 +607,88 @@ function stopRuntime() {
 	stop();
 }
 
+function projectPasswordKey(serverBase: string, projectID: string): string {
+	const server = new URL(serverBase || '/', window.location.origin).href;
+	return `chirone-project-password:${JSON.stringify([server, projectID])}`;
+}
+
+export function getProjectPassword(serverBase: string, projectID: string): string {
+	if (typeof window === 'undefined') return '';
+	try {
+		const key = projectPasswordKey(serverBase, projectID);
+		return sessionProjectPasswords.get(key) ?? window.localStorage.getItem(key) ?? '';
+	} catch {
+		return '';
+	}
+}
+
+function storeProjectPassword(serverBase: string, projectID: string, password: string) {
+	if (typeof window === 'undefined') return;
+	const key = projectPasswordKey(serverBase, projectID);
+	try {
+		if (password) {
+			window.localStorage.setItem(key, password);
+		} else {
+			window.localStorage.removeItem(key);
+		}
+		sessionProjectPasswords.delete(key);
+	} catch {
+		sessionProjectPasswords.set(key, password);
+	}
+}
+
+export function validateProjectPassword(password: string) {
+	if (/[^\x20-\x7e]/.test(password) || password !== password.trim()) {
+		throw new Error('Usa solo caratteri ASCII stampabili, senza spazi iniziali o finali.');
+	}
+}
+
+export async function createCollabProject(
+	projectID: string,
+	password: string,
+	adminPassword: string
+): Promise<boolean> {
+	validateProjectPassword(password);
+	validateProjectPassword(adminPassword);
+	const config = get(collabConfig);
+	const response = await fetch(`${config.base}/api/project/create`, {
+		method: 'POST',
+		redirect: 'error',
+		headers: {
+			'Content-Type': 'application/json',
+			'X-Chirone-Admin-Password': adminPassword
+		},
+		body: JSON.stringify({ project: projectID, password })
+	});
+	if (!response.ok) throw new Error((await response.text()) || `HTTP ${response.status}`);
+	if (config !== get(collabConfig)) return false;
+	setCollabProject(projectID, password);
+	return true;
+}
+
+export function fetchCollabProject(
+	serverBase: string,
+	path: string,
+	projectID: string,
+	init?: RequestInit
+): Promise<Response> {
+	const url = `${serverBase}/api/${path}?project=${encodeURIComponent(projectID)}`;
+	const password = getProjectPassword(serverBase, projectID);
+	if (!password) return fetch(url, init);
+	const headers = new Headers(init?.headers);
+	headers.set(projectPasswordHeader, password);
+	return fetch(url, { ...init, headers, redirect: 'error' });
+}
+
+function projectPasswordRejected(response: Response): boolean {
+	return response.status === 401 || response.status === 403;
+}
+
 function startCollabRuntime(serverBase: string, projectID: string): () => void {
 	const clientID = buildClientID();
-	const projectURL = `${serverBase}/api/project?project=${encodeURIComponent(projectID)}`;
-	const projectVersionURL = `${serverBase}/api/project-version?project=${encodeURIComponent(projectID)}`;
-	const glyphURL = `${serverBase}/api/glyph?project=${encodeURIComponent(projectID)}`;
-	const syntaxURL = `${serverBase}/api/syntax?project=${encodeURIComponent(projectID)}`;
-	const metricsURL = `${serverBase}/api/metrics?project=${encodeURIComponent(projectID)}`;
-	const eventsURL = `${serverBase}/api/events?project=${encodeURIComponent(projectID)}&stream=${encodeURIComponent(clientID)}`;
+	const runtime = new AbortController();
+	const request = (path: string, init?: RequestInit) =>
+		fetchCollabProject(serverBase, path, projectID, { ...init, signal: runtime.signal });
 	const shaURL = `${serverBase}/api/version`;
 
 	let stopped = false;
@@ -541,20 +698,25 @@ function startCollabRuntime(serverBase: string, projectID: string): () => void {
 	let reconnectAttempts = 0;
 	let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 	let pushTimer: ReturnType<typeof setTimeout> | undefined;
+	let fullPushTimer: ReturnType<typeof setTimeout> | undefined;
 	let versionPollTimer: ReturnType<typeof setInterval> | undefined;
 	let nextVersionPollAt = 0;
 	let inFlightReload: Promise<boolean> | null = null;
 	let inFlightPush = false;
 	let pendingPush = false;
-	let eventSource: EventSource | null = null;
+	let streamController: AbortController | null = null;
 
 	let glyphVersions = new Map<string, number>();
 	let syntaxVersions = new Map<string, number>();
 	let metricsVersion = 0;
+	let metadataVersion = 0;
+	let fontVersions = new Map<string, number>();
 
 	let knownGlyphHashes = new Map<string, string>();
 	let knownSyntaxHashes = new Map<string, string>();
 	let knownMetricsHash = '';
+	let knownMetadataHash = '';
+	let knownFontHashes = new Map<string, string>();
 
 	const pendingGlyphUpserts = new Map<string, GlyphInput>();
 	const pendingGlyphDeletes = new Set<string>();
@@ -565,6 +727,7 @@ function startCollabRuntime(serverBase: string, projectID: string): () => void {
 	const unsubs: Array<() => void> = [];
 
 	const setStatus = (state: CollabState, message: string) => {
+		if (stopped && state !== 'disabled') return;
 		collabStatus.set({
 			enabled: true,
 			state,
@@ -572,6 +735,10 @@ function startCollabRuntime(serverBase: string, projectID: string): () => void {
 			version: lastVersion,
 			message
 		});
+	};
+
+	const showPasswordRequired = () => {
+		setStatus('error', 'Password del progetto richiesta. Seleziona il progetto in Progetto.');
 	};
 
 	const ensureSelectedGlyph = (nextGlyphs: Array<GlyphInput>) => {
@@ -595,47 +762,40 @@ function startCollabRuntime(serverBase: string, projectID: string): () => void {
 			get(syntaxes).map((syntax) => [syntax.id, stableStringify(syntax)])
 		);
 		knownMetricsHash = stableStringify(get(metrics));
+		knownMetadataHash = stableStringify(get(fontMetadata));
+		knownFontHashes = new Map(
+			get(fontDefinitions).map((font) => [font.id, stableStringify(font)])
+		);
 	};
 
-	const applyVersionMapsFromSnapshot = (
-		snapshot: FontProjectSnapshot,
-		response?: ProjectResponse
-	) => {
-		if (response) {
-			glyphVersions = new Map(Object.entries(response.glyphVersions ?? {}));
-			syntaxVersions = new Map(Object.entries(response.syntaxVersions ?? {}));
-			metricsVersion = Math.max(0, response.metricsVersion ?? 0);
-			return;
-		}
-
-		const nextGlyphVersions = new Map<string, number>();
-		for (const glyph of snapshot.glyphs) {
-			nextGlyphVersions.set(glyph.id, Math.max(1, glyphVersions.get(glyph.id) ?? 1));
-		}
-		glyphVersions = nextGlyphVersions;
-
-		const nextSyntaxVersions = new Map<string, number>();
-		for (const syntax of snapshot.syntaxes) {
-			nextSyntaxVersions.set(syntax.id, Math.max(1, syntaxVersions.get(syntax.id) ?? 1));
-		}
-		syntaxVersions = nextSyntaxVersions;
-		metricsVersion = Math.max(1, metricsVersion || 1);
+	const applyVersionMapsFromSnapshot = (response: ProjectResponse) => {
+		glyphVersions = new Map(Object.entries(response.glyphVersions ?? {}));
+		syntaxVersions = new Map(Object.entries(response.syntaxVersions ?? {}));
+		metricsVersion = response.metricsVersion ?? 0;
+		metadataVersion = response.metadataVersion ?? 0;
+		fontVersions = new Map(Object.entries(response.fontsVersions ?? {}));
 	};
 
-	const applyRemoteSnapshot = (
-		snapshot: FontProjectSnapshot,
-		nextVersion: number,
-		response?: ProjectResponse
-	) => {
+	const applyRemoteSnapshot = (snapshot: ProjectResponse) => {
 		isApplyingRemote = true;
 		glyphs.set(snapshot.glyphs);
 		syntaxes.set(snapshot.syntaxes);
 		metrics.set(snapshot.metrics);
+		if (snapshot.metadata) fontMetadata.set(snapshot.metadata);
+		if (snapshot.metadataPresets) metadataPresets.set(snapshot.metadataPresets);
+		if (snapshot.metricsPresets) metricsPresets.set(snapshot.metricsPresets);
+		if (snapshot.fonts) {
+			fontDefinitions.set(snapshot.fonts);
+			const currentFontID = get(activeFontId);
+			if (!snapshot.fonts.some((font) => font.id === currentFontID)) {
+				activeFontId.set(snapshot.fonts[0]?.id ?? '');
+			}
+		}
 		ensureSelectedGlyph(snapshot.glyphs);
 		isApplyingRemote = false;
 
-		lastVersion = Math.max(lastVersion, nextVersion);
-		applyVersionMapsFromSnapshot(snapshot, response);
+		lastVersion = Math.max(lastVersion, snapshot.version);
+		applyVersionMapsFromSnapshot(snapshot);
 		refreshLocalHashes();
 		clearPendingOps();
 	};
@@ -741,17 +901,76 @@ function startCollabRuntime(serverBase: string, projectID: string): () => void {
 		refreshLocalHashes();
 	};
 
+	const applyRemoteMetadataUpdate = (
+		nextMeta: FontMetadata,
+		entityVersion: number,
+		globalVersion: number
+	) => {
+		isApplyingRemote = true;
+		fontMetadata.set(nextMeta);
+		isApplyingRemote = false;
+
+		metadataVersion = entityVersion;
+		lastVersion = Math.max(lastVersion, globalVersion);
+		refreshLocalHashes();
+	};
+
+	const applyRemoteFontUpsert = (
+		font: FontDefinition,
+		entityVersion: number,
+		globalVersion: number
+	) => {
+		const current = get(fontDefinitions);
+		const index = current.findIndex((item) => item.id === font.id);
+		const next = [...current];
+		if (index >= 0) {
+			next[index] = font;
+		} else {
+			next.push(font);
+		}
+		isApplyingRemote = true;
+		fontDefinitions.set(next);
+		if (!get(activeFontId) && next.length > 0) {
+			activeFontId.set(next[0].id);
+		}
+		isApplyingRemote = false;
+
+		fontVersions.set(font.id, entityVersion);
+		lastVersion = Math.max(lastVersion, globalVersion);
+		refreshLocalHashes();
+	};
+
+	const applyRemoteFontDelete = (
+		fontID: string,
+		entityVersion: number,
+		globalVersion: number
+	) => {
+		isApplyingRemote = true;
+		fontDefinitions.set(get(fontDefinitions).filter((item) => item.id !== fontID));
+		isApplyingRemote = false;
+
+		fontVersions.delete(fontID);
+		lastVersion = Math.max(lastVersion, globalVersion);
+		refreshLocalHashes();
+	};
+
+	function coerceSingleFont(input: unknown): FontDefinition | null {
+		if (!isObjectRecord(input)) return null;
+		if (typeof input.id !== 'string' || !input.id.trim()) return null;
+		return input as FontDefinition;
+	}
+
 	const scheduleReconnect = () => {
 		if (stopped || reconnectTimer) return;
 		const delay = Math.min(10000, 500 * 2 ** reconnectAttempts);
 		reconnectAttempts += 1;
 		reconnectTimer = setTimeout(() => {
 			reconnectTimer = undefined;
-			connectSSE();
+			void connectSSE();
 		}, delay);
 	};
 
-	const schedulePush = (delay = 200) => {
+	const schedulePush = (delay = 500) => {
 		if (stopped || !localSyncReady || isApplyingRemote) return;
 		if (pushTimer) clearTimeout(pushTimer);
 		pushTimer = setTimeout(() => {
@@ -778,7 +997,7 @@ function startCollabRuntime(serverBase: string, projectID: string): () => void {
 		}
 		knownGlyphHashes = nextHashes;
 		if (!isApplyingRemote) {
-			schedulePush(180);
+			schedulePush(400);
 		}
 	};
 
@@ -800,7 +1019,7 @@ function startCollabRuntime(serverBase: string, projectID: string): () => void {
 		}
 		knownSyntaxHashes = nextHashes;
 		if (!isApplyingRemote) {
-			schedulePush(180);
+			schedulePush(400);
 		}
 	};
 
@@ -808,9 +1027,108 @@ function startCollabRuntime(serverBase: string, projectID: string): () => void {
 		const hash = stableStringify(currentMetrics);
 		if (knownMetricsHash !== hash && !isApplyingRemote) {
 			pendingMetrics = cloneMetrics(currentMetrics);
-			schedulePush(180);
+			schedulePush(400);
 		}
 		knownMetricsHash = hash;
+	};
+
+	const syncLocalMetadata = (currentMeta: FontMetadata) => {
+		const hash = stableStringify(currentMeta);
+		if (knownMetadataHash !== hash && !isApplyingRemote) {
+			void pushMetadataUpdate(currentMeta);
+		}
+		knownMetadataHash = hash;
+	};
+
+	const syncLocalFonts = (currentFonts: Array<FontDefinition>) => {
+		const nextHashes = new Map<string, string>();
+		for (const font of currentFonts) {
+			const hash = stableStringify(font);
+			nextHashes.set(font.id, hash);
+			if (knownFontHashes.get(font.id) !== hash && !isApplyingRemote) {
+				void pushFontUpsert(font);
+			}
+		}
+		for (const fontID of knownFontHashes.keys()) {
+			if (!nextHashes.has(fontID) && !isApplyingRemote) {
+				void pushFontDelete(fontID);
+			}
+		}
+		knownFontHashes = nextHashes;
+	};
+
+	const pushMetadataUpdate = async (meta: FontMetadata) => {
+		try {
+			const body = JSON.stringify({
+				clientId: clientID,
+				baseVersion: metadataVersion,
+				metadata: meta
+			});
+			const response = await request('metadata', {
+				method: 'PUT',
+				headers: { 'Content-Type': 'application/json' },
+				body
+			});
+			if (response.ok) {
+				const p = (await response.json()) as unknown;
+				if (isObjectRecord(p) && typeof p.version === 'number') {
+					metadataVersion = Math.max(metadataVersion, p.version);
+				}
+			} else if (response.status === 409) {
+				void reloadProjectSnapshot('metadata conflict');
+			}
+		} catch {
+			/* retry on next change */
+		}
+	};
+
+	const pushFontUpsert = async (font: FontDefinition) => {
+		try {
+			const currentVersion = fontVersions.get(font.id) ?? 0;
+			const body = JSON.stringify({
+				clientId: clientID,
+				baseVersion: currentVersion,
+				font: font
+			});
+			const response = await request('font', {
+				method: 'PUT',
+				headers: { 'Content-Type': 'application/json' },
+				body
+			});
+			if (response.ok) {
+				const p = (await response.json()) as unknown;
+				if (isObjectRecord(p) && typeof p.version === 'number') {
+					fontVersions.set(font.id, Math.max(currentVersion, p.version));
+				}
+			} else if (response.status === 409) {
+				void reloadProjectSnapshot('font upsert conflict');
+			}
+		} catch {
+			/* retry on next change */
+		}
+	};
+
+	const pushFontDelete = async (fontID: string) => {
+		try {
+			const currentVersion = fontVersions.get(fontID) ?? 0;
+			const body = JSON.stringify({
+				clientId: clientID,
+				baseVersion: currentVersion,
+				id: fontID
+			});
+			const response = await request('font', {
+				method: 'DELETE',
+				headers: { 'Content-Type': 'application/json' },
+				body
+			});
+			if (response.ok) {
+				fontVersions.delete(fontID);
+			} else if (response.status === 409) {
+				void reloadProjectSnapshot('font delete conflict');
+			}
+		} catch {
+			/* retry on next change */
+		}
 	};
 
 	const queueFullLocalState = () => {
@@ -828,6 +1146,80 @@ function startCollabRuntime(serverBase: string, projectID: string): () => void {
 
 		pendingMetrics = cloneMetrics(get(metrics));
 		schedulePush(0);
+	};
+
+	const pushFullSnapshot = async () => {
+		if (stopped || !localSyncReady) return;
+		// Clear pending individual pushes — the full snapshot covers everything
+		pendingGlyphUpserts.clear();
+		pendingGlyphDeletes.clear();
+		pendingSyntaxUpserts.clear();
+		pendingSyntaxDeletes.clear();
+		pendingMetrics = null;
+		try {
+			const body = JSON.stringify({
+				clientId: clientID,
+				baseVersion: lastVersion,
+				glyphs: JSON.parse(JSON.stringify(get(glyphs))),
+				syntaxes: JSON.parse(JSON.stringify(get(syntaxes))),
+				metrics: JSON.parse(JSON.stringify(get(metrics))),
+				metadata: JSON.parse(JSON.stringify(get(fontMetadata))),
+				metricsPresets: JSON.parse(JSON.stringify(get(metricsPresets))),
+				metadataPresets: JSON.parse(JSON.stringify(get(metadataPresets))),
+				fonts: JSON.parse(JSON.stringify(get(fontDefinitions)))
+			});
+			const response = await request('project', {
+				method: 'PUT',
+				headers: { 'Content-Type': 'application/json' },
+				body
+			});
+			if (response.status === 409) {
+				const ok = await reloadProjectSnapshot('full push conflict');
+				if (ok) {
+					// Retry with updated version from reload
+					const retryBody = JSON.stringify({
+						clientId: clientID,
+						baseVersion: lastVersion,
+						glyphs: JSON.parse(JSON.stringify(get(glyphs))),
+						syntaxes: JSON.parse(JSON.stringify(get(syntaxes))),
+						metrics: JSON.parse(JSON.stringify(get(metrics))),
+						metadata: JSON.parse(JSON.stringify(get(fontMetadata))),
+						metricsPresets: JSON.parse(JSON.stringify(get(metricsPresets))),
+						metadataPresets: JSON.parse(JSON.stringify(get(metadataPresets))),
+						fonts: JSON.parse(JSON.stringify(get(fontDefinitions)))
+					});
+					const retryResp = await request('project', {
+						method: 'PUT',
+						headers: { 'Content-Type': 'application/json' },
+						body: retryBody
+					});
+					if (retryResp.ok) {
+						const p = (await retryResp.json()) as unknown;
+						const d = coerceProjectResponse(p);
+						if (d && d.version >= lastVersion) {
+							lastVersion = d.version;
+							applyVersionMapsFromSnapshot(d);
+						}
+					}
+				}
+				return;
+			}
+			if (!response.ok) return;
+			const payload = (await response.json()) as unknown;
+			const doc = coerceProjectResponse(payload);
+			if (doc && doc.version >= lastVersion) {
+				lastVersion = doc.version;
+				applyVersionMapsFromSnapshot(doc);
+			}
+		} catch {
+			// ignore push errors
+		}
+	};
+
+	// Exposed via syncProjectNow() so callers can deterministically
+	// push a full snapshot and await server acknowledgement.
+	activeSyncFullSnapshot = async () => {
+		await pushFullSnapshot();
 	};
 
 	type PendingOperation =
@@ -941,12 +1333,13 @@ function startCollabRuntime(serverBase: string, projectID: string): () => void {
 			switch (op.type) {
 				case 'glyph_upsert': {
 					const baseVersion = glyphVersions.get(op.id) ?? 0;
-					response = await fetch(glyphURL, {
+					response = await request('glyph', {
 						method: 'PUT',
 						headers: { 'Content-Type': 'application/json' },
 						body: JSON.stringify({
 							clientId: clientID,
 							baseVersion,
+							fontId: get(activeFontId),
 							glyph: op.glyph
 						})
 					});
@@ -954,12 +1347,13 @@ function startCollabRuntime(serverBase: string, projectID: string): () => void {
 				}
 				case 'glyph_delete': {
 					const baseVersion = glyphVersions.get(op.id) ?? 0;
-					response = await fetch(glyphURL, {
+					response = await request('glyph', {
 						method: 'DELETE',
 						headers: { 'Content-Type': 'application/json' },
 						body: JSON.stringify({
 							clientId: clientID,
 							baseVersion,
+							fontId: get(activeFontId),
 							id: op.id
 						})
 					});
@@ -967,7 +1361,7 @@ function startCollabRuntime(serverBase: string, projectID: string): () => void {
 				}
 				case 'syntax_upsert': {
 					const baseVersion = syntaxVersions.get(op.id) ?? 0;
-					response = await fetch(syntaxURL, {
+					response = await request('syntax', {
 						method: 'PUT',
 						headers: { 'Content-Type': 'application/json' },
 						body: JSON.stringify({
@@ -980,19 +1374,20 @@ function startCollabRuntime(serverBase: string, projectID: string): () => void {
 				}
 				case 'syntax_delete': {
 					const baseVersion = syntaxVersions.get(op.id) ?? 0;
-					response = await fetch(syntaxURL, {
+					response = await request('syntax', {
 						method: 'DELETE',
 						headers: { 'Content-Type': 'application/json' },
 						body: JSON.stringify({
 							clientId: clientID,
 							baseVersion,
+							fontId: get(activeFontId),
 							id: op.id
 						})
 					});
 					break;
 				}
 				case 'metrics_update': {
-					response = await fetch(metricsURL, {
+					response = await request('metrics', {
 						method: 'PUT',
 						headers: { 'Content-Type': 'application/json' },
 						body: JSON.stringify({
@@ -1004,9 +1399,11 @@ function startCollabRuntime(serverBase: string, projectID: string): () => void {
 					break;
 				}
 			}
+			if (stopped) return false;
 
 			if (response.status === 409) {
 				const payload = (await response.json().catch(() => null)) as unknown;
+				if (stopped) return false;
 				const conflict = coerceEntitySyncResponse(payload);
 				if (conflict) {
 					handleEntityConflictResponse(conflict);
@@ -1020,6 +1417,7 @@ function startCollabRuntime(serverBase: string, projectID: string): () => void {
 			}
 
 			const payload = (await response.json()) as unknown;
+			if (stopped) return false;
 			const ok = coerceEntitySyncResponse(payload);
 			if (!ok) {
 				throw new Error('sync push failed: invalid response payload');
@@ -1062,16 +1460,21 @@ function startCollabRuntime(serverBase: string, projectID: string): () => void {
 		inFlightReload = (async () => {
 			setStatus('connecting', `Reloading snapshot (${reason})...`);
 			try {
-				const response = await fetch(projectURL, { cache: 'no-store' });
+				const response = await request('project', { cache: 'no-store' });
+				if (projectPasswordRejected(response)) {
+					showPasswordRequired();
+					return false;
+				}
 				if (!response.ok) {
 					throw new Error(`reload failed: ${response.status}`);
 				}
 				const payload = (await response.json()) as unknown;
+				if (stopped) return false;
 				const document = coerceProjectResponse(payload);
 				if (!document) {
 					throw new Error('reload failed: invalid response payload');
 				}
-				applyRemoteSnapshot(document, document.version, document);
+				applyRemoteSnapshot(document);
 				setStatus('connected', `Reloaded snapshot (v${lastVersion})`);
 				return true;
 			} catch (error) {
@@ -1095,7 +1498,7 @@ function startCollabRuntime(serverBase: string, projectID: string): () => void {
 		nextVersionPollAt = now + minInterval;
 
 		try {
-			const response = await fetch(projectVersionURL, { cache: 'no-store' });
+			const response = await request('project-version', { cache: 'no-store' });
 			if (response.status === 404 || !response.ok) return;
 			const payload = (await response.json()) as unknown;
 			const versionState = coerceProjectVersionResponse(payload);
@@ -1135,108 +1538,140 @@ function startCollabRuntime(serverBase: string, projectID: string): () => void {
 		}
 	};
 
-	const connectSSE = () => {
-		if (stopped) return;
-		if (eventSource) {
-			eventSource.close();
-			eventSource = null;
+	const handleStreamEvent = (event: string, data: string) => {
+		let payload: unknown;
+		try {
+			payload = JSON.parse(data);
+		} catch {
+			return;
 		}
-
-		setStatus('connecting', `Connecting stream for "${projectID}"...`);
-
-		const es = new EventSource(eventsURL);
-		eventSource = es;
-
-		es.onopen = () => {
-			reconnectAttempts = 0;
-			setStatus('connected', `Realtime sync active (v${lastVersion})`);
-		};
-
-		es.addEventListener('snapshot', (event) => {
-			if (stopped) return;
-			let payload: unknown;
-			try {
-				payload = JSON.parse((event as MessageEvent).data);
-			} catch {
-				return;
-			}
+		if (event === 'snapshot') {
 			if (!isObjectRecord(payload)) return;
-			const sender = typeof payload.clientId === 'string' ? payload.clientId : undefined;
 			const response = coerceProjectResponse(payload);
 			if (!response) return;
-			if (sender && sender === clientID) {
+			if (payload.clientId === clientID) {
 				lastVersion = Math.max(lastVersion, response.version);
 				return;
 			}
 			if (response.version <= lastVersion) return;
-			applyRemoteSnapshot(response, response.version, response);
+			applyRemoteSnapshot(response);
 			setStatus('connected', `Received snapshot (v${lastVersion})`);
-		});
+			return;
+		}
 
-		const handleEntityEvent = (eventName: string) => {
-			es.addEventListener(eventName, (event) => {
-				if (stopped) return;
-				let payload: unknown;
-				try {
-					payload = JSON.parse((event as MessageEvent).data);
-				} catch {
-					return;
-				}
-				const update = coerceEntityEvent(payload);
-				if (!update) return;
-				if (update.clientId && update.clientId === clientID) {
-					lastVersion = Math.max(lastVersion, update.version);
-					return;
-				}
-				if (update.version > 0 && update.version <= lastVersion) return;
-				if (update.version > 0 && update.version > lastVersion + 1) {
-					void reloadProjectSnapshot(`stream gap: v${lastVersion} -> v${update.version}`);
-					return;
-				}
+		const update = coerceEntityEvent(payload);
+		if (!update) return;
+		if (update.clientId === clientID) {
+			lastVersion = Math.max(lastVersion, update.version);
+			return;
+		}
+		if (update.version > 0 && update.version <= lastVersion) return;
+		if (update.version > 0 && update.version > lastVersion + 1) {
+			void reloadProjectSnapshot(`stream gap: v${lastVersion} -> v${update.version}`);
+			return;
+		}
 
-				if (update.entity === 'glyph') {
-					if (!update.entityId) return;
-					if (update.entityDeleted) {
-						applyRemoteGlyphDelete(update.entityId, update.entityVersion, update.version);
-					} else {
-						const glyph = coerceGlyph(update.payload);
-						if (!glyph) return;
-						applyRemoteGlyphUpsert(glyph, update.entityVersion, update.version);
-					}
-				} else if (update.entity === 'syntax') {
-					if (!update.entityId) return;
-					if (update.entityDeleted) {
-						applyRemoteSyntaxDelete(update.entityId, update.entityVersion, update.version);
-					} else {
-						const syntax = coerceSyntax(update.payload);
-						if (!syntax) return;
-						applyRemoteSyntaxUpsert(syntax, update.entityVersion, update.version);
-					}
-				} else if (update.entity === 'metrics') {
-					const nextMetrics = coerceMetrics(update.payload);
-					if (!nextMetrics) return;
-					applyRemoteMetricsUpdate(nextMetrics, update.entityVersion, update.version);
-				}
-
-				setStatus('connected', `Received update (v${lastVersion})`);
-			});
-		};
-
-		handleEntityEvent('glyph_upsert');
-		handleEntityEvent('glyph_delete');
-		handleEntityEvent('syntax_upsert');
-		handleEntityEvent('syntax_delete');
-		handleEntityEvent('metrics_update');
-
-		es.onerror = () => {
-			if (stopped) return;
-			setStatus('offline', 'Realtime stream disconnected, retrying...');
-			es.close();
-			if (eventSource === es) {
-				eventSource = null;
+		if (update.entity === 'glyph') {
+			if (!update.entityId) return;
+			if (update.entityDeleted) {
+				applyRemoteGlyphDelete(update.entityId, update.entityVersion, update.version);
+			} else {
+				const glyph = coerceGlyph(update.payload);
+				if (!glyph) return;
+				applyRemoteGlyphUpsert(glyph, update.entityVersion, update.version);
 			}
-			scheduleReconnect();
-		};
+		} else if (update.entity === 'syntax') {
+			if (!update.entityId) return;
+			if (update.entityDeleted) {
+				applyRemoteSyntaxDelete(update.entityId, update.entityVersion, update.version);
+			} else {
+				const syntax = coerceSyntax(update.payload);
+				if (!syntax) return;
+				applyRemoteSyntaxUpsert(syntax, update.entityVersion, update.version);
+			}
+		} else if (update.entity === 'metrics') {
+			const nextMetrics = coerceMetrics(update.payload);
+			if (!nextMetrics) return;
+			applyRemoteMetricsUpdate(nextMetrics, update.entityVersion, update.version);
+		} else if (update.entity === 'metadata') {
+			const nextMeta = coerceFontMetadata(update.payload);
+			if (!nextMeta) return;
+			applyRemoteMetadataUpdate(nextMeta, update.entityVersion, update.version);
+		} else if (update.entity === 'font') {
+			if (!update.entityId) return;
+			if (update.entityDeleted) {
+				applyRemoteFontDelete(update.entityId, update.entityVersion, update.version);
+			} else {
+				const font = coerceSingleFont(update.payload);
+				if (!font) return;
+				applyRemoteFontUpsert(font, update.entityVersion, update.version);
+			}
+		}
+		setStatus('connected', `Received update (v${lastVersion})`);
+	};
+
+	const connectSSE = async () => {
+		if (stopped) return;
+		streamController?.abort();
+		const controller = new AbortController();
+		streamController = controller;
+		let passwordRejected = false;
+		setStatus('connecting', `Connecting stream for "${projectID}"...`);
+
+		try {
+			const response = await fetchCollabProject(serverBase, 'events', projectID, {
+				headers: { Accept: 'text/event-stream' },
+				cache: 'no-store',
+				signal: controller.signal
+			});
+			if (controller.signal.aborted) return;
+			passwordRejected = projectPasswordRejected(response);
+			if (passwordRejected) {
+				showPasswordRequired();
+				return;
+			}
+			if (!response.ok || !response.body) return;
+
+			reconnectAttempts = 0;
+			setStatus('connected', `Realtime sync active (v${lastVersion})`);
+			const reader = response.body.getReader();
+			const decoder = new TextDecoder();
+			let buffer = '';
+			try {
+				while (!controller.signal.aborted) {
+					const { done, value } = await reader.read();
+					if (done || controller.signal.aborted) break;
+					buffer += decoder.decode(value, { stream: true });
+
+					let start = 0;
+					let end: number;
+					while ((end = buffer.indexOf('\n\n', start)) !== -1) {
+						const newline = buffer.indexOf('\n', start);
+						const dataStart = newline + 1;
+						if (
+							newline < end &&
+							buffer.startsWith('event: ', start) &&
+							buffer.startsWith('data: ', dataStart)
+						) {
+							handleStreamEvent(buffer.slice(start + 7, newline), buffer.slice(dataStart + 6, end));
+						}
+						start = end + 2;
+					}
+					buffer = buffer.slice(start);
+				}
+			} finally {
+				reader.releaseLock();
+			}
+		} catch {
+			// Network failure follows the same reconnect path as a closed stream.
+		} finally {
+			if (streamController === controller) streamController = null;
+			if (!controller.signal.aborted && !passwordRejected) {
+				setStatus('offline', 'Realtime stream disconnected, retrying...');
+				scheduleReconnect();
+			}
+			controller.abort();
+		}
 	};
 
 	const bootstrap = async () => {
@@ -1245,36 +1680,71 @@ function startCollabRuntime(serverBase: string, projectID: string): () => void {
 		void loadVersionInfo(shaURL);
 
 		try {
-			const response = await fetch(projectURL, { cache: 'no-store' });
+			const response = await request('project', { cache: 'no-store' });
+			if (stopped) return;
+			if (projectPasswordRejected(response)) {
+				showPasswordRequired();
+				return;
+			}
 			if (response.status === 404) {
+				// Project deleted on server — clear client state
+				glyphs.set([]);
+				syntaxes.set([]);
+				if (typeof window !== 'undefined') {
+					try {
+						const keys = Object.keys(window.localStorage).filter((k) =>
+							k.startsWith('chirone-glyphs-')
+						);
+						for (const key of keys) window.localStorage.removeItem(key);
+					} catch {
+						/* ignore */
+					}
+				}
 				loadedRemote = false;
 			} else if (!response.ok) {
 				throw new Error(`load failed: ${response.status}`);
 			} else {
 				const payload = (await response.json()) as unknown;
+				if (stopped) return;
 				const document = coerceProjectResponse(payload);
 				if (!document) {
 					throw new Error('load failed: invalid response payload');
 				}
-				applyRemoteSnapshot(document, document.version, document);
+				applyRemoteSnapshot(document);
 				loadedRemote = true;
 				setStatus('connected', `Loaded snapshot (v${lastVersion})`);
 			}
 		} catch (error) {
 			setStatus('offline', error instanceof Error ? error.message : 'load failed');
 		}
+		if (stopped) return;
 
 		refreshLocalHashes();
 		unsubs.push(glyphs.subscribe(syncLocalGlyphQueue));
 		unsubs.push(syntaxes.subscribe(syncLocalSyntaxQueue));
 		unsubs.push(metrics.subscribe(syncLocalMetricsQueue));
+		unsubs.push(fontMetadata.subscribe(syncLocalMetadata));
+		unsubs.push(fontDefinitions.subscribe(syncLocalFonts));
+
+		// Push full snapshot only for presets (metadata and fonts use per-entity API)
+		const debouncedFullPush = () => {
+			if (!localSyncReady || isApplyingRemote) return;
+			if (fullPushTimer) clearTimeout(fullPushTimer);
+			fullPushTimer = setTimeout(() => {
+				void pushFullSnapshot();
+			}, 300);
+		};
+		unsubs.push(metricsPresets.subscribe(debouncedFullPush));
+		unsubs.push(metadataPresets.subscribe(debouncedFullPush));
+
 		localSyncReady = true;
 
 		if (!loadedRemote) {
 			queueFullLocalState();
+			debouncedFullPush();
 		}
 
-		connectSSE();
+		void connectSSE();
 		versionPollTimer = setInterval(() => {
 			void pollProjectVersion();
 		}, 1000);
@@ -1286,16 +1756,16 @@ function startCollabRuntime(serverBase: string, projectID: string): () => void {
 	return () => {
 		stopped = true;
 		localSyncReady = false;
+		activeSyncFullSnapshot = null;
+		runtime.abort();
+		streamController?.abort();
 		for (const unsub of unsubs) {
 			unsub();
 		}
 		if (pushTimer) clearTimeout(pushTimer);
 		if (reconnectTimer) clearTimeout(reconnectTimer);
 		if (versionPollTimer) clearInterval(versionPollTimer);
-		if (eventSource) {
-			eventSource.close();
-			eventSource = null;
-		}
+		if (fullPushTimer) clearTimeout(fullPushTimer);
 		setStatus('disabled', 'Collaboration stopped');
 	};
 }
