@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+/// <reference types="vitest/jsdom" />
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 // SvelteKit virtual module — mocked for unit tests
 vi.mock('$env/dynamic/public', () => ({
-	env: {}
+	env: { PUBLIC_CHIRONE_ALLOW_SYNC_API_BASE_OVERRIDE: 'true' }
 }));
 
 import { get } from 'svelte/store';
@@ -26,7 +27,10 @@ import {
 	syncProjectNow,
 	collabStatus,
 	collabConfig,
-	setCollabProject
+	fetchCollabProject,
+	initCollabSync,
+	setCollabProject,
+	setCollabServer
 } from '$lib/collab/client';
 
 function resetAllStores() {
@@ -169,4 +173,110 @@ describe('collabStatus defaults', () => {
 		expect(config).toHaveProperty('server');
 		expect(config).toHaveProperty('base');
 	});
+});
+
+it('restarts stale credentials, scopes headers, and consumes split authenticated events', async () => {
+	const server = 'https://sync.example';
+	const project = 'protected';
+	const secret = 'scoped-password';
+	const header = 'X-Chirone-Password';
+	const updatedAt = '2026-01-01T00:00:00Z';
+	const snapshot = {
+		project,
+		updatedAt,
+		glyphs: [],
+		syntaxes: [],
+		metrics: defaultMetrics,
+		metricsPresets: []
+	};
+	const update = {
+		type: 'metadata_update',
+		entity: 'metadata',
+		entityVersion: 1,
+		version: 3,
+		payload: { ...defaultMetadata, familyName: 'Font è' }
+	};
+	const bytes = new TextEncoder().encode(
+		`: connected\n\nevent: snapshot\ndata: ${JSON.stringify({ ...snapshot, version: 2 })}\n\n` +
+			`event: metadata_update\ndata: ${JSON.stringify(update)}\n\n: ping\n\n`
+	);
+	const splitUTF8 = bytes.indexOf(0xc3) + 1;
+	const network = vi.fn(async (url: string, init?: RequestInit) => {
+		const target = new URL(url);
+		const projectID = target.searchParams.get('project');
+		if (target.origin === server && projectID === project) {
+			if (new Headers(init?.headers).get(header) !== secret) {
+				return new Response(null, { status: 403 });
+			}
+		}
+		if (target.pathname === '/api/events') {
+			return new Response(
+				new ReadableStream<Uint8Array>({
+					start(controller) {
+						init?.signal?.addEventListener('abort', () => controller.close(), { once: true });
+						controller.enqueue(bytes.subarray(0, 15));
+						controller.enqueue(bytes.subarray(15, splitUTF8));
+						controller.enqueue(bytes.subarray(splitUTF8));
+					}
+				}),
+				{ headers: { 'Content-Type': 'text/event-stream' } }
+			);
+		}
+		return Response.json({ ...snapshot, project: projectID, version: 1 });
+	});
+
+	vi.stubGlobal('localStorage', jsdom.window.localStorage);
+	vi.stubGlobal('fetch', network);
+	let stop: (() => void) | undefined;
+	vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+	try {
+		localStorage.setItem(`chirone-pwd-${project}`, 'legacy-password');
+		setCollabServer(server);
+		setCollabProject(project, 'stale-password');
+		stop = initCollabSync();
+		await vi.waitFor(() => expect(get(collabStatus).state).toBe('error'));
+		expect(network.mock.calls.some(([url]) => url.includes('/api/events'))).toBe(false);
+
+		setCollabProject(project, secret);
+		await vi.waitFor(() => expect(get(fontMetadata).familyName).toBe('Font è'));
+
+		const [eventURL, stream] = network.mock.calls.find(([url]) => url.includes('/api/events'))!;
+		const params = new URL(eventURL).searchParams;
+		expect(params.get('project')).toBe(project);
+		expect([...params.values()]).not.toContain(secret);
+		expect(new Headers(stream?.headers).get(header)).toBe(secret);
+		expect(stream?.redirect).toBe('error');
+		const [, version] = network.mock.calls.find(([url]) => url.includes('/api/project-version'))!;
+		expect(new Headers(version?.headers).get(header)).toBe(secret);
+
+		const snapshotWrite = [
+			expect.stringContaining('/api/project?'),
+			expect.objectContaining({ method: 'PUT' })
+		];
+		await vi.advanceTimersByTimeAsync(350);
+		expect(network.mock.calls).not.toContainEqual(snapshotWrite);
+		metricsPresets.set([{ ...defaultMetrics, id: 'local', name: 'Local' }]);
+		await vi.advanceTimersByTimeAsync(350);
+		expect(network.mock.calls).toContainEqual(snapshotWrite);
+
+		setCollabProject('public');
+		expect(stream?.signal?.aborted).toBe(true);
+
+		await fetchCollabProject(server, 'revisions', 'public');
+		await fetchCollabProject('https://other.example', 'revisions', project);
+		const revisionPasswords = network.mock.calls
+			.filter(([url]) => url.includes('/api/revisions'))
+			.map(([, options]) => new Headers(options?.headers).get(header));
+		expect(revisionPasswords).toEqual([null, null]);
+	} finally {
+		stop?.();
+		setCollabProject(project, '');
+		setCollabProject('default');
+		setCollabServer('');
+		localStorage.removeItem(`chirone-pwd-${project}`);
+		localStorage.removeItem('chirone-sync-project');
+		resetAllStores();
+		vi.unstubAllGlobals();
+		vi.useRealTimers();
+	}
 });

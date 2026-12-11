@@ -98,7 +98,7 @@ tasks:
     desc: Run Docker image on localhost:8080 with persistent data volume
     deps: [docker:build]
     cmds:
-      - docker run --rm -e PORT=${PORT:-8080} -p ${PORT:-8080}:${PORT:-8080} -v ${VOLUME:-chirone-data}:/app/data ${IMAGE:-chirone}:${TAG:-latest}
+      - docker run --rm -e PORT=${PORT:-8080} -e CHIRONE_ADMIN_PASSWORD -p ${PORT:-8080}:${PORT:-8080} -v ${VOLUME:-chirone-data}:/app/data ${IMAGE:-chirone}:${TAG:-latest}
 
   docker:tag:ghcr:
     desc: Tag local image for GHCR

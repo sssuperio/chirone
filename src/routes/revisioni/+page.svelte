@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { collabConfig, collabStatus } from '$lib/collab/client';
+	import { collabConfig, collabStatus, fetchCollabProject } from '$lib/collab/client';
 	import Button from '$lib/ui/button.svelte';
 
 	type RevisionMeta = {
@@ -75,16 +75,6 @@
 		};
 	}
 
-	function revisionsURL(projectID: string): string {
-		const collabServerBase = $collabConfig.base;
-		return `${collabServerBase}/api/revisions?project=${encodeURIComponent(projectID)}`;
-	}
-
-	function revisionRevertURL(projectID: string): string {
-		const collabServerBase = $collabConfig.base;
-		return `${collabServerBase}/api/revisions/revert?project=${encodeURIComponent(projectID)}`;
-	}
-
 	function formatDate(value: string): string {
 		const date = new Date(value);
 		if (Number.isNaN(date.getTime())) return value;
@@ -101,7 +91,9 @@
 		successMessage = '';
 
 		try {
-			const response = await fetch(revisionsURL(projectID), { cache: 'no-store' });
+			const response = await fetchCollabProject($collabConfig.base, 'revisions', projectID, {
+				cache: 'no-store'
+			});
 			if (!response.ok) {
 				throw new Error(`load failed: ${response.status}`);
 			}
@@ -135,7 +127,7 @@
 		successMessage = '';
 
 		try {
-			const response = await fetch(revisionsURL(projectID), {
+			const response = await fetchCollabProject($collabConfig.base, 'revisions', projectID, {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
@@ -169,7 +161,7 @@
 		successMessage = '';
 
 		try {
-			const response = await fetch(revisionRevertURL(projectID), {
+			const response = await fetchCollabProject($collabConfig.base, 'revisions/revert', projectID, {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({

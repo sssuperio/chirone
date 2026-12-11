@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
@@ -27,21 +28,18 @@ import (
 
 var version = "dev"
 
-const defaultRuntimeSyncAPIBase = "https://chirone.sssuper.io"
-
-func adminPassword() string {
-	if pw := os.Getenv("CHIRONE_ADMIN_PASSWORD"); pw != "" {
-		return pw
-	}
-	return "ch1r0ne"
-}
+const (
+	defaultRuntimeSyncAPIBase = "https://chirone.sssuper.io"
+	projectPasswordHeader     = "X-Chirone-Password"
+	adminPasswordHeader       = "X-Chirone-Admin-Password"
+)
 
 func loadEnvFile(path string) {
 	f, err := os.Open(path)
 	if err != nil {
 		return
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
@@ -59,7 +57,9 @@ func loadEnvFile(path string) {
 			continue
 		}
 		if _, exists := os.LookupEnv(key); !exists {
-			os.Setenv(key, val)
+			if err := os.Setenv(key, val); err != nil {
+				log.Printf("setting environment variable %q: %v", key, err)
+			}
 		}
 	}
 }
@@ -87,11 +87,16 @@ type projectSnapshot struct {
 }
 
 type projectDocument struct {
-	Project      string `json:"project"`
-	Version      int64  `json:"version"`
-	UpdatedAt    string `json:"updatedAt"`
-	PasswordHash string `json:"passwordHash,omitempty"`
+	Project   string `json:"project"`
+	Version   int64  `json:"version"`
+	UpdatedAt string `json:"updatedAt"`
 	projectSnapshot
+}
+
+// Keep the verifier in storage, never in project responses or events.
+type storedProjectDocument struct {
+	projectDocument
+	PasswordHash string `json:"passwordHash,omitempty"`
 }
 
 type updateProjectRequest struct {
@@ -189,9 +194,14 @@ type entityUpdateResponse struct {
 
 type projectResponse struct {
 	projectDocument
+	projectVersions
+}
+
+type projectVersions struct {
 	GlyphVersions           map[string]int64 `json:"glyphVersions,omitempty"`
 	SyntaxVersions          map[string]int64 `json:"syntaxVersions,omitempty"`
 	MetricsVersion          int64            `json:"metricsVersion,omitempty"`
+	MetadataVersion         int64            `json:"metadataVersion,omitempty"`
 	MetricsPresetsVersions  map[string]int64 `json:"metricsPresetsVersions,omitempty"`
 	MetadataPresetsVersions map[string]int64 `json:"metadataPresetsVersions,omitempty"`
 	FontsVersions           map[string]int64 `json:"fontsVersions,omitempty"`
@@ -267,6 +277,12 @@ type projectSetPasswordRequest struct {
 	OldPassword string `json:"oldPassword,omitempty"`
 }
 
+func validProjectPassword(password string) bool {
+	return password == strings.TrimSpace(password) && strings.IndexFunc(password, func(r rune) bool {
+		return r < ' ' || r > '~'
+	}) < 0
+}
+
 func hashPassword(password string) string {
 	if password == "" {
 		return ""
@@ -279,7 +295,7 @@ func verifyPassword(password, hash string) bool {
 	if hash == "" {
 		return true
 	}
-	return hashPassword(password) == hash
+	return subtle.ConstantTimeCompare([]byte(hashPassword(password)), []byte(hash)) == 1
 }
 
 func (e *versionConflictError) Error() string {
@@ -299,6 +315,7 @@ type projectEvent struct {
 	EntityDeleted bool            `json:"entityDeleted,omitempty"`
 	Payload       json.RawMessage `json:"payload,omitempty"`
 	projectDocument
+	*projectVersions
 }
 
 type projectState struct {
@@ -318,6 +335,8 @@ type projectState struct {
 	MetadataPresetsVersion map[string]int64
 	FontsVersion           map[string]int64
 	Subs                   map[chan projectEvent]struct{}
+	passwordHash           string
+	passwordChanged        chan struct{}
 }
 
 type hub struct {
@@ -327,8 +346,11 @@ type hub struct {
 }
 
 var (
-	projectIDPattern  = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
-	revisionIDPattern = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+	projectIDPattern   = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+	revisionIDPattern  = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+	errProjectPassword = errors.New("invalid password")
+	errProjectExists   = errors.New("project already exists")
+	errAdminPassword   = errors.New("admin password required")
 )
 
 func newHub(dataDir string) *hub {
@@ -541,12 +563,11 @@ func rebuildProjectSnapshot(state *projectState) error {
 	return nil
 }
 
-func newProjectStateFromDocument(doc projectDocument) (*projectState, error) {
-	snapshot, err := normalizeSnapshot(doc.projectSnapshot)
+func parseProjectSnapshot(snapshot projectSnapshot) (*projectState, error) {
+	snapshot, err := normalizeSnapshot(snapshot)
 	if err != nil {
 		return nil, err
 	}
-	doc.projectSnapshot = snapshot
 
 	glyphMap, err := parseEntityArrayByID(snapshot.Glyphs, "glyphs")
 	if err != nil {
@@ -580,38 +601,30 @@ func newProjectStateFromDocument(doc projectDocument) (*projectState, error) {
 		return nil, err
 	}
 
-	state := &projectState{
-		Doc:                    doc,
-		Glyphs:                 glyphMap,
-		Syntaxes:               syntaxMap,
-		Metrics:                metrics,
-		Metadata:               metadata,
-		MetricsPresets:         metricsPresetsMap,
-		MetadataPresets:        metadataPresetsMap,
-		Fonts:                  fontsMap,
-		GlyphVersions:          map[string]int64{},
-		SyntaxVersions:         map[string]int64{},
-		MetricsVersion:         1,
-		MetricsPresetsVersion:  map[string]int64{},
-		MetadataPresetsVersion: map[string]int64{},
-		FontsVersion:           map[string]int64{},
-		Subs:                   map[chan projectEvent]struct{}{},
+	return &projectState{
+		Glyphs:          glyphMap,
+		Syntaxes:        syntaxMap,
+		Metrics:         metrics,
+		Metadata:        metadata,
+		MetricsPresets:  metricsPresetsMap,
+		MetadataPresets: metadataPresetsMap,
+		Fonts:           fontsMap,
+	}, nil
+}
+
+func newProjectStateFromDocument(doc projectDocument) (*projectState, error) {
+	state, err := parseProjectSnapshot(doc.projectSnapshot)
+	if err != nil {
+		return nil, err
 	}
-	for id := range glyphMap {
-		state.GlyphVersions[id] = 1
-	}
-	for id := range syntaxMap {
-		state.SyntaxVersions[id] = 1
-	}
-	for id := range metricsPresetsMap {
-		state.MetricsPresetsVersion[id] = 1
-	}
-	for id := range metadataPresetsMap {
-		state.MetadataPresetsVersion[id] = 1
-	}
-	for id := range fontsMap {
-		state.FontsVersion[id] = 1
-	}
+	state.Doc = doc
+	state.GlyphVersions = mergeVersionMap(nil, state.Glyphs, nil)
+	state.SyntaxVersions = mergeVersionMap(nil, state.Syntaxes, nil)
+	state.MetricsVersion = 1
+	state.MetricsPresetsVersion = mergeVersionMap(nil, state.MetricsPresets, nil)
+	state.MetadataPresetsVersion = mergeVersionMap(nil, state.MetadataPresets, nil)
+	state.FontsVersion = mergeVersionMap(nil, state.Fonts, nil)
+	state.Subs = map[chan projectEvent]struct{}{}
 	if err := rebuildProjectSnapshot(state); err != nil {
 		return nil, err
 	}
@@ -698,70 +711,44 @@ func (h *hub) projectRevisionFile(projectID, revisionID string) string {
 	return filepath.Join(h.projectRevisionDir(projectID), fmt.Sprintf("%s.json", revisionID))
 }
 
-func (h *hub) loadProjectFromDisk(projectID string) (*projectDocument, error) {
-	bytes, err := os.ReadFile(h.projectFile(projectID))
+func (h *hub) loadProjectFromDisk(projectID string) (*storedProjectDocument, error) {
+	raw, err := os.ReadFile(h.projectFile(projectID))
 	if err != nil {
 		return nil, err
 	}
 
-	var doc projectDocument
-	if err := json.Unmarshal(bytes, &doc); err == nil && len(doc.Glyphs) > 0 {
-		doc.Project = sanitizeProjectID(projectID)
-		if doc.Version < 1 {
-			doc.Version = 1
-		}
-		if doc.UpdatedAt == "" {
-			doc.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
-		}
-
-		snapshot, err := normalizeSnapshot(doc.projectSnapshot)
-		if err != nil {
-			return nil, err
-		}
-		doc.projectSnapshot = snapshot
-		return &doc, nil
-	}
-
-	// Backward compatibility with plain exported GTL JSON:
-	// {"glyphs":[...], "syntaxes":[...], "metrics":{...}}
-	var snapshot projectSnapshot
-	if err := json.Unmarshal(bytes, &snapshot); err != nil {
+	var doc *storedProjectDocument
+	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, err
 	}
-	normalized, err := normalizeSnapshot(snapshot)
+	if doc == nil {
+		return nil, errors.New("invalid project document")
+	}
+
+	// Plain GTL exports have the same snapshot fields but no project metadata.
+	doc.Project = projectID
+	if doc.Version < 1 {
+		doc.Version = 1
+	}
+	if doc.UpdatedAt == "" {
+		doc.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	doc.projectSnapshot, err = normalizeSnapshot(doc.projectSnapshot)
 	if err != nil {
 		return nil, err
 	}
-
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	compatDoc := &projectDocument{
-		Project:         projectID,
-		Version:         1,
-		UpdatedAt:       now,
-		projectSnapshot: normalized,
-	}
-
-	return compatDoc, nil
+	return doc, nil
 }
 
-func (h *hub) saveProjectToDisk(doc projectDocument) error {
-	if err := os.MkdirAll(h.dataDir, 0o755); err != nil {
-		return err
-	}
-
-	bytes, err := json.MarshalIndent(doc, "", "  ")
+func (h *hub) saveProjectToDisk(doc projectDocument, passwordHash string) error {
+	raw, err := json.MarshalIndent(storedProjectDocument{
+		projectDocument: doc,
+		PasswordHash:    passwordHash,
+	}, "", "  ")
 	if err != nil {
 		return err
 	}
-
-	target := h.projectFile(doc.Project)
-	temp := target + ".tmp"
-
-	if err := os.WriteFile(temp, bytes, 0o644); err != nil {
-		return err
-	}
-
-	return os.Rename(temp, target)
+	return writeJSONAtomic(h.projectFile(doc.Project), raw)
 }
 
 func writeJSONAtomic(target string, bytes []byte) error {
@@ -872,7 +859,13 @@ func entityFileNamesByID(items map[string]json.RawMessage) map[string]string {
 }
 
 func (h *hub) saveProjectStateToDisk(projectID string, state *projectState) error {
-	if err := h.saveProjectToDisk(state.Doc); err != nil {
+	// Serialize canonical writes with password rotation. A delayed save must
+	// not restore an older snapshot or verifier.
+	h.mu.Lock()
+	current := h.projects[projectID]
+	err := h.saveProjectToDisk(current.Doc, current.passwordHash)
+	h.mu.Unlock()
+	if err != nil {
 		return err
 	}
 
@@ -1005,21 +998,13 @@ func cloneInt64Map(input map[string]int64) map[string]int64 {
 
 func cloneProjectStateForPersist(state *projectState) *projectState {
 	return &projectState{
-		Doc:                    state.Doc,
-		Glyphs:                 cloneRawMap(state.Glyphs),
-		Syntaxes:               cloneRawMap(state.Syntaxes),
-		Metrics:                cloneRawMessage(state.Metrics),
-		Metadata:               cloneRawMessage(state.Metadata),
-		MetricsPresets:         cloneRawMap(state.MetricsPresets),
-		MetadataPresets:        cloneRawMap(state.MetadataPresets),
-		Fonts:                  cloneRawMap(state.Fonts),
-		GlyphVersions:          cloneInt64Map(state.GlyphVersions),
-		SyntaxVersions:         cloneInt64Map(state.SyntaxVersions),
-		MetricsVersion:         state.MetricsVersion,
-		MetricsPresetsVersion:  cloneInt64Map(state.MetricsPresetsVersion),
-		MetadataPresetsVersion: cloneInt64Map(state.MetadataPresetsVersion),
-		FontsVersion:           cloneInt64Map(state.FontsVersion),
-		Subs:                   nil,
+		Glyphs:          cloneRawMap(state.Glyphs),
+		Syntaxes:        cloneRawMap(state.Syntaxes),
+		Metrics:         cloneRawMessage(state.Metrics),
+		Metadata:        cloneRawMessage(state.Metadata),
+		MetricsPresets:  cloneRawMap(state.MetricsPresets),
+		MetadataPresets: cloneRawMap(state.MetadataPresets),
+		Fonts:           cloneRawMap(state.Fonts),
 	}
 }
 
@@ -1037,13 +1022,16 @@ func cloneProjectSnapshot(snapshot projectSnapshot) projectSnapshot {
 
 func projectResponseFromState(state *projectState) projectResponse {
 	return projectResponse{
-		projectDocument:         state.Doc,
-		GlyphVersions:           cloneInt64Map(state.GlyphVersions),
-		SyntaxVersions:          cloneInt64Map(state.SyntaxVersions),
-		MetricsVersion:          state.MetricsVersion,
-		MetricsPresetsVersions:  cloneInt64Map(state.MetricsPresetsVersion),
-		MetadataPresetsVersions: cloneInt64Map(state.MetadataPresetsVersion),
-		FontsVersions:           cloneInt64Map(state.FontsVersion),
+		projectDocument: state.Doc,
+		projectVersions: projectVersions{
+			GlyphVersions:           cloneInt64Map(state.GlyphVersions),
+			SyntaxVersions:          cloneInt64Map(state.SyntaxVersions),
+			MetricsVersion:          state.MetricsVersion,
+			MetadataVersion:         state.MetadataVersion,
+			MetricsPresetsVersions:  cloneInt64Map(state.MetricsPresetsVersion),
+			MetadataPresetsVersions: cloneInt64Map(state.MetadataPresetsVersion),
+			FontsVersions:           cloneInt64Map(state.FontsVersion),
+		},
 	}
 }
 
@@ -1259,12 +1247,6 @@ func (h *hub) loadRevisionDocument(projectID, revisionID string) (*revisionDocum
 		doc.CreatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	}
 
-	snapshot, err := normalizeSnapshot(doc.projectSnapshot)
-	if err != nil {
-		return nil, err
-	}
-	doc.projectSnapshot = snapshot
-
 	return &doc, nil
 }
 
@@ -1363,77 +1345,7 @@ func (h *hub) revertRevision(projectID, revisionID, clientID string) (projectRes
 		return projectResponse{}, err
 	}
 
-	nextGlyphs, err := parseEntityArrayByID(revision.Glyphs, "glyphs")
-	if err != nil {
-		return projectResponse{}, err
-	}
-	nextSyntaxes, err := parseEntityArrayByID(revision.Syntaxes, "syntaxes")
-	if err != nil {
-		return projectResponse{}, err
-	}
-	nextMetrics, err := normalizedRawObject(revision.Metrics, "metrics")
-	if err != nil {
-		return projectResponse{}, err
-	}
-
-	var (
-		response    projectResponse
-		persistCopy *projectState
-		channels    []chan projectEvent
-	)
-
-	h.mu.Lock()
-	state, err := h.getOrCreateProjectStateLocked(projectID)
-	if err != nil {
-		h.mu.Unlock()
-		return projectResponse{}, err
-	}
-
-	sameGlyphs := entityRawMapsEqual(state.Glyphs, nextGlyphs)
-	sameSyntaxes := entityRawMapsEqual(state.Syntaxes, nextSyntaxes)
-	sameMetrics := string(state.Metrics) == string(nextMetrics)
-
-	if sameGlyphs && sameSyntaxes && sameMetrics {
-		response = projectResponseFromState(state)
-		h.mu.Unlock()
-		return response, nil
-	}
-
-	state.GlyphVersions = mergeVersionMap(state.GlyphVersions, nextGlyphs, state.Glyphs)
-	state.SyntaxVersions = mergeVersionMap(state.SyntaxVersions, nextSyntaxes, state.Syntaxes)
-	if !sameMetrics {
-		if state.MetricsVersion < 1 {
-			state.MetricsVersion = 1
-		} else {
-			state.MetricsVersion++
-		}
-	}
-
-	state.Glyphs = nextGlyphs
-	state.Syntaxes = nextSyntaxes
-	state.Metrics = nextMetrics
-	if err := applyProjectMutation(state, projectID); err != nil {
-		h.mu.Unlock()
-		return projectResponse{}, err
-	}
-
-	response = projectResponseFromState(state)
-	persistCopy = cloneProjectStateForPersist(state)
-	channels = collectSubscriberChannels(state)
-	h.mu.Unlock()
-
-	if persistCopy != nil {
-		if err := h.saveProjectStateToDisk(projectID, persistCopy); err != nil {
-			return projectResponse{}, err
-		}
-	}
-	publishProjectEvent(channels, projectEvent{
-		Type:            "snapshot",
-		ClientID:        clientID,
-		projectDocument: state.Doc,
-	})
-
-	return response, nil
+	return h.replaceProjectSnapshot(projectID, clientID, nil, revision.projectSnapshot)
 }
 
 func collectSubscriberChannels(state *projectState) []chan projectEvent {
@@ -1463,19 +1375,24 @@ func publishProjectEvent(channels []chan projectEvent, event projectEvent) {
 	}
 }
 
-func (h *hub) loadStateFromDisk(projectID string) (*projectState, bool, error) {
+func (h *hub) getProjectStateLocked(projectID string) (*projectState, error) {
+	if state := h.projects[projectID]; state != nil {
+		return state, nil
+	}
 	doc, err := h.loadProjectFromDisk(projectID)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, false, nil
-		}
-		return nil, false, err
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
 	}
-	state, err := newProjectStateFromDocument(*doc)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	return state, true, nil
+	state, err := newProjectStateFromDocument(doc.projectDocument)
+	if err != nil {
+		return nil, err
+	}
+	state.passwordHash = doc.PasswordHash
+	h.projects[projectID] = state
+	return state, nil
 }
 
 func newEmptyProjectState(projectID string) (*projectState, error) {
@@ -1534,20 +1451,11 @@ func mergeVersionMap(existing map[string]int64, next map[string]json.RawMessage,
 }
 
 func (h *hub) getOrCreateProjectStateLocked(projectID string) (*projectState, error) {
-	if state, ok := h.projects[projectID]; ok {
-		return state, nil
+	state, err := h.getProjectStateLocked(projectID)
+	if err != nil || state != nil {
+		return state, err
 	}
-
-	loadedState, loaded, err := h.loadStateFromDisk(projectID)
-	if err != nil {
-		return nil, err
-	}
-	if loaded && loadedState != nil {
-		h.projects[projectID] = loadedState
-		return loadedState, nil
-	}
-
-	state, err := newEmptyProjectState(projectID)
+	state, err = newEmptyProjectState(projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -1555,78 +1463,88 @@ func (h *hub) getOrCreateProjectStateLocked(projectID string) (*projectState, er
 	return state, nil
 }
 
+func (h *hub) projectStateForAccessLocked(projectID, password string) (*projectState, error) {
+	state, err := h.getProjectStateLocked(projectID)
+	if err == nil && state != nil && !verifyPassword(password, state.passwordHash) {
+		return nil, errProjectPassword
+	}
+	return state, err
+}
+
 func (h *hub) getProject(projectID string) (projectDocument, bool, error) {
-	projectID = sanitizeProjectID(projectID)
-
-	h.mu.RLock()
-	if state, ok := h.projects[projectID]; ok {
-		doc := state.Doc
-		h.mu.RUnlock()
-		return doc, true, nil
-	}
-	h.mu.RUnlock()
-
-	loadedState, exists, err := h.loadStateFromDisk(projectID)
-	if err != nil {
-		return projectDocument{}, false, err
-	}
-	if !exists || loadedState == nil {
-		return projectDocument{}, false, nil
-	}
-
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if state, ok := h.projects[projectID]; ok {
-		return state.Doc, true, nil
+	state, err := h.getProjectStateLocked(sanitizeProjectID(projectID))
+	if err != nil || state == nil {
+		return projectDocument{}, false, err
 	}
-	h.projects[projectID] = loadedState
-	return loadedState.Doc, true, nil
+	return state.Doc, true, nil
 }
 
 func (h *hub) getProjectResponse(projectID string) (projectResponse, bool, error) {
-	projectID = sanitizeProjectID(projectID)
-
-	h.mu.RLock()
-	if state, ok := h.projects[projectID]; ok {
-		resp := projectResponse{
-			projectDocument: state.Doc,
-			GlyphVersions:   cloneInt64Map(state.GlyphVersions),
-			SyntaxVersions:  cloneInt64Map(state.SyntaxVersions),
-			MetricsVersion:  state.MetricsVersion,
-		}
-		h.mu.RUnlock()
-		return resp, true, nil
-	}
-	h.mu.RUnlock()
-
-	loadedState, exists, err := h.loadStateFromDisk(projectID)
-	if err != nil {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	state, err := h.getProjectStateLocked(sanitizeProjectID(projectID))
+	if err != nil || state == nil {
 		return projectResponse{}, false, err
 	}
-	if !exists || loadedState == nil {
-		return projectResponse{}, false, nil
-	}
+	return projectResponseFromState(state), true, nil
+}
 
+func (h *hub) createProject(projectID, password string) (projectMeta, error) {
 	h.mu.Lock()
-	if state, ok := h.projects[projectID]; ok {
-		resp := projectResponse{
-			projectDocument: state.Doc,
-			GlyphVersions:   cloneInt64Map(state.GlyphVersions),
-			SyntaxVersions:  cloneInt64Map(state.SyntaxVersions),
-			MetricsVersion:  state.MetricsVersion,
-		}
-		h.mu.Unlock()
-		return resp, true, nil
+	defer h.mu.Unlock()
+	state, err := h.getProjectStateLocked(projectID)
+	if err != nil {
+		return projectMeta{}, err
 	}
-	h.projects[projectID] = loadedState
-	resp := projectResponse{
-		projectDocument: loadedState.Doc,
-		GlyphVersions:   cloneInt64Map(loadedState.GlyphVersions),
-		SyntaxVersions:  cloneInt64Map(loadedState.SyntaxVersions),
-		MetricsVersion:  loadedState.MetricsVersion,
+	if state != nil {
+		return projectMeta{}, errProjectExists
 	}
-	h.mu.Unlock()
-	return resp, true, nil
+	state, err = newEmptyProjectState(projectID)
+	if err != nil {
+		return projectMeta{}, err
+	}
+	state.passwordHash = hashPassword(password)
+	if err := h.saveProjectToDisk(state.Doc, state.passwordHash); err != nil {
+		return projectMeta{}, err
+	}
+	return projectMeta{
+		Project:     state.Doc.Project,
+		Version:     state.Doc.Version,
+		UpdatedAt:   state.Doc.UpdatedAt,
+		HasPassword: state.passwordHash != "",
+	}, nil
+}
+
+func (h *hub) setProjectPassword(projectID, oldPassword, password string, admin bool) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	state, err := h.projectStateForAccessLocked(projectID, oldPassword)
+	if err != nil {
+		return err
+	}
+	if state == nil {
+		return os.ErrNotExist
+	}
+	passwordHash := hashPassword(password)
+	if passwordHash == state.passwordHash {
+		return nil
+	}
+	if state.passwordHash == "" && !admin {
+		return errAdminPassword
+	}
+	if err := h.saveProjectToDisk(state.Doc, passwordHash); err != nil {
+		return err
+	}
+	state.passwordHash = passwordHash
+	if state.passwordChanged != nil {
+		// Stop existing streams and exclude them from future event broadcasts.
+		close(state.passwordChanged)
+		state.passwordChanged = nil
+		clear(state.Subs)
+	}
+	return nil
 }
 
 func (h *hub) getOrCreateProjectResponse(projectID string) (projectResponse, error) {
@@ -1643,30 +1561,30 @@ func (h *hub) getOrCreateProjectResponse(projectID string) (projectResponse, err
 	return projectResponseFromState(state), nil
 }
 
-func (h *hub) subscribe(projectID string, out chan projectEvent) (projectDocument, bool, error) {
-	projectID = sanitizeProjectID(projectID)
-
-	doc, exists, err := h.getProject(projectID)
-	if err != nil {
-		return projectDocument{}, false, err
-	}
-
+func (h *hub) subscribe(projectID, password string, out chan projectEvent) (projectResponse, bool, <-chan struct{}, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	state, ok := h.projects[projectID]
-	if !ok {
+	state, err := h.projectStateForAccessLocked(projectID, password)
+	if err != nil {
+		return projectResponse{}, false, nil, err
+	}
+	exists := state != nil
+	if !exists {
 		state, err = newEmptyProjectState(projectID)
 		if err != nil {
-			return projectDocument{}, false, err
+			return projectResponse{}, false, nil, err
 		}
 		h.projects[projectID] = state
-		doc = state.Doc
-		exists = false
+	}
+	if state.passwordChanged == nil {
+		state.passwordChanged = make(chan struct{})
 	}
 	state.Subs[out] = struct{}{}
-
-	return doc, exists, nil
+	if !exists {
+		return projectResponse{}, false, state.passwordChanged, nil
+	}
+	return projectResponseFromState(state), true, state.passwordChanged, nil
 }
 
 func (h *hub) unsubscribe(projectID string, out chan projectEvent) {
@@ -1680,103 +1598,90 @@ func (h *hub) unsubscribe(projectID string, out chan projectEvent) {
 	}
 }
 
-func (h *hub) updateProject(projectID string, req updateProjectRequest) (projectDocument, error) {
-	projectID = sanitizeProjectID(projectID)
-	snapshot, err := normalizeSnapshot(req.projectSnapshot)
+func (h *hub) replaceProjectSnapshot(projectID, clientID string, baseVersion *int64, snapshot projectSnapshot) (projectResponse, error) {
+	next, err := parseProjectSnapshot(snapshot)
 	if err != nil {
-		return projectDocument{}, err
+		return projectResponse{}, err
 	}
-
-	nextGlyphs, err := parseEntityArrayByID(snapshot.Glyphs, "glyphs")
-	if err != nil {
-		return projectDocument{}, err
-	}
-	nextSyntaxes, err := parseEntityArrayByID(snapshot.Syntaxes, "syntaxes")
-	if err != nil {
-		return projectDocument{}, err
-	}
-	nextMetrics, err := normalizedRawObject(snapshot.Metrics, "metrics")
-	if err != nil {
-		return projectDocument{}, err
-	}
-
-	var (
-		doc         projectDocument
-		persistCopy *projectState
-		channels    []chan projectEvent
-	)
 
 	h.mu.Lock()
-	state, ok := h.projects[projectID]
-	if !ok {
-		loadedState, loaded, err := h.loadStateFromDisk(projectID)
-		if err != nil {
-			h.mu.Unlock()
-			return projectDocument{}, err
-		}
-		if loaded && loadedState != nil {
-			state = loadedState
-		} else {
-			state, err = newEmptyProjectState(projectID)
-			if err != nil {
-				h.mu.Unlock()
-				return projectDocument{}, err
-			}
-		}
-		h.projects[projectID] = state
-	}
-
-	if req.BaseVersion == nil {
+	state, err := h.getOrCreateProjectStateLocked(projectID)
+	if err != nil {
 		h.mu.Unlock()
-		return projectDocument{}, errors.New("missing baseVersion")
+		return projectResponse{}, err
 	}
-	if *req.BaseVersion != state.Doc.Version {
-		conflictDoc := state.Doc
-		h.mu.Unlock()
-		return projectDocument{}, &versionConflictError{
-			ExpectedVersion: *req.BaseVersion,
-			Current:         conflictDoc,
+
+	if baseVersion != nil && *baseVersion != state.Doc.Version {
+		conflict := &versionConflictError{
+			ExpectedVersion: *baseVersion,
+			Current:         state.Doc,
 		}
-	}
-
-	state.GlyphVersions = mergeVersionMap(state.GlyphVersions, nextGlyphs, state.Glyphs)
-	state.SyntaxVersions = mergeVersionMap(state.SyntaxVersions, nextSyntaxes, state.Syntaxes)
-	if string(state.Metrics) != string(nextMetrics) {
-		if state.MetricsVersion < 1 {
-			state.MetricsVersion = 1
-		} else {
-			state.MetricsVersion++
-		}
-	}
-
-	state.Glyphs = nextGlyphs
-	state.Syntaxes = nextSyntaxes
-	state.Metrics = nextMetrics
-
-	state.Doc.Project = projectID
-	state.Doc.Version++
-	state.Doc.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
-	if err := rebuildProjectSnapshot(state); err != nil {
 		h.mu.Unlock()
-		return projectDocument{}, err
+		return projectResponse{}, conflict
 	}
 
-	doc = state.Doc
-	persistCopy = cloneProjectStateForPersist(state)
-	channels = collectSubscriberChannels(state)
+	// Older clients and revisions omit these fields. Only explicit values replace them.
+	if len(snapshot.Metadata) == 0 {
+		next.Metadata = state.Metadata
+	}
+	if len(snapshot.MetricsPresets) == 0 {
+		next.MetricsPresets = state.MetricsPresets
+	}
+	if len(snapshot.MetadataPresets) == 0 {
+		next.MetadataPresets = state.MetadataPresets
+	}
+	if len(snapshot.Fonts) == 0 {
+		next.Fonts = state.Fonts
+	}
+
+	sameMetrics := string(state.Metrics) == string(next.Metrics)
+	sameMetadata := string(state.Metadata) == string(next.Metadata)
+	if state.Doc.Version > 0 && sameMetrics && sameMetadata &&
+		entityRawMapsEqual(state.Glyphs, next.Glyphs) &&
+		entityRawMapsEqual(state.Syntaxes, next.Syntaxes) &&
+		entityRawMapsEqual(state.MetricsPresets, next.MetricsPresets) &&
+		entityRawMapsEqual(state.MetadataPresets, next.MetadataPresets) &&
+		entityRawMapsEqual(state.Fonts, next.Fonts) {
+		response := projectResponseFromState(state)
+		h.mu.Unlock()
+		return response, nil
+	}
+
+	state.GlyphVersions = mergeVersionMap(state.GlyphVersions, next.Glyphs, state.Glyphs)
+	state.SyntaxVersions = mergeVersionMap(state.SyntaxVersions, next.Syntaxes, state.Syntaxes)
+	state.MetricsPresetsVersion = mergeVersionMap(state.MetricsPresetsVersion, next.MetricsPresets, state.MetricsPresets)
+	state.MetadataPresetsVersion = mergeVersionMap(state.MetadataPresetsVersion, next.MetadataPresets, state.MetadataPresets)
+	state.FontsVersion = mergeVersionMap(state.FontsVersion, next.Fonts, state.Fonts)
+	if !sameMetrics {
+		state.MetricsVersion++
+	}
+	if !sameMetadata {
+		state.MetadataVersion++
+	}
+	state.Glyphs, state.Syntaxes = next.Glyphs, next.Syntaxes
+	state.Metrics, state.Metadata = next.Metrics, next.Metadata
+	state.MetricsPresets, state.MetadataPresets, state.Fonts = next.MetricsPresets, next.MetadataPresets, next.Fonts
+	if err := applyProjectMutation(state, projectID); err != nil {
+		h.mu.Unlock()
+		return projectResponse{}, err
+	}
+
+	response := projectResponseFromState(state)
+	persistCopy := cloneProjectStateForPersist(state)
+	channels := collectSubscriberChannels(state)
 	h.mu.Unlock()
 
 	if err := h.saveProjectStateToDisk(projectID, persistCopy); err != nil {
-		return projectDocument{}, err
+		return projectResponse{}, err
 	}
-
 	publishProjectEvent(channels, projectEvent{
 		Type:            "snapshot",
-		ClientID:        req.ClientID,
-		projectDocument: doc,
+		ClientID:        clientID,
+		projectDocument: response.projectDocument,
+		projectVersions: &response.projectVersions,
 	})
 
-	return doc, nil
+	return response, nil
 }
 
 func applyProjectMutation(state *projectState, projectID string) error {
@@ -2164,7 +2069,7 @@ func (h *hub) deleteFont(projectID string, req deleteFontRequest) (entityUpdateR
 		response    entityUpdateResponse
 		persistCopy *projectState
 		channels    []chan projectEvent
-		event       *projectEvent
+		event       projectEvent
 	)
 
 	h.mu.Lock()
@@ -2208,7 +2113,7 @@ func (h *hub) deleteFont(projectID string, req deleteFontRequest) (entityUpdateR
 	}
 	persistCopy = cloneProjectStateForPersist(state)
 	channels = collectSubscriberChannels(state)
-	event = &projectEvent{
+	event = projectEvent{
 		Type:            "font_delete",
 		ClientID:        req.ClientID,
 		Entity:          "font",
@@ -2229,14 +2134,10 @@ func (h *hub) deleteFont(projectID string, req deleteFontRequest) (entityUpdateR
 	}
 	h.mu.Unlock()
 
-	if persistCopy != nil {
-		if err := h.saveProjectStateToDisk(projectID, persistCopy); err != nil {
-			return entityUpdateResponse{}, err
-		}
+	if err := h.saveProjectStateToDisk(projectID, persistCopy); err != nil {
+		return entityUpdateResponse{}, err
 	}
-	if event != nil {
-		publishProjectEvent(channels, *event)
-	}
+	publishProjectEvent(channels, event)
 
 	return response, nil
 }
@@ -2511,12 +2412,14 @@ func (h *hub) updateMetrics(projectID string, req updateMetricsRequest) (entityU
 }
 
 type server struct {
-	hub         *hub
-	allowOrigin string
-	uiDir       string
-	uiFS        fs.FS
-	appVersion  string
-	appSHA      string
+	projectLocksMu sync.Mutex
+	projectLocks   map[string]*projectRequestLock
+	hub            *hub
+	allowOrigin    string
+	uiDir          string
+	uiFS           fs.FS
+	appVersion     string
+	appSHA         string
 }
 
 func resolveGitSHA() string {
@@ -2585,7 +2488,7 @@ func (s *server) writeCORS(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Vary", "Origin")
 	w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type,Last-Event-ID")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type,Last-Event-ID,"+projectPasswordHeader+","+adminPasswordHeader)
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0")
 	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("Expires", "0")
@@ -2647,24 +2550,77 @@ func writeEntityConflict(w http.ResponseWriter, projectID string, conflictErr *e
 	})
 }
 
-func (s *server) projectNeedsPassword(projectID string) bool {
-	doc, exists, err := s.hub.getProject(projectID)
-	if err != nil || !exists {
-		return false
-	}
-	return doc.PasswordHash != ""
+type projectRequestLock struct {
+	sync.RWMutex
+	users int
 }
 
-func (s *server) checkProjectPassword(r *http.Request, projectID string) bool {
-	doc, exists, err := s.hub.getProject(projectID)
-	if err != nil || !exists {
-		return true
+// Keep authorization and the data operation on the same side of a password change.
+func (s *server) lockProjectRequest(projectID string, write bool) func() {
+	s.projectLocksMu.Lock()
+	if s.projectLocks == nil {
+		s.projectLocks = make(map[string]*projectRequestLock)
 	}
-	if doc.PasswordHash == "" {
-		return true
+	lock := s.projectLocks[projectID]
+	if lock == nil {
+		lock = &projectRequestLock{}
+		s.projectLocks[projectID] = lock
 	}
-	password := r.Header.Get("X-Chirone-Password")
-	return verifyPassword(password, doc.PasswordHash)
+	lock.users++
+	s.projectLocksMu.Unlock()
+	if write {
+		lock.Lock()
+	} else {
+		lock.RLock()
+	}
+	return func() {
+		if write {
+			lock.Unlock()
+		} else {
+			lock.RUnlock()
+		}
+		s.projectLocksMu.Lock()
+		lock.users--
+		if lock.users == 0 {
+			delete(s.projectLocks, projectID)
+		}
+		s.projectLocksMu.Unlock()
+	}
+}
+
+func requestProjectID(r *http.Request) string {
+	return sanitizeProjectID(r.URL.Query().Get("project"))
+}
+
+func (s *server) projectRoute(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodOptions {
+			projectID := requestProjectID(r)
+			defer s.lockProjectRequest(projectID, r.Method != http.MethodGet)()
+			s.hub.mu.Lock()
+			_, err := s.hub.projectStateForAccessLocked(projectID, r.Header.Get(projectPasswordHeader))
+			s.hub.mu.Unlock()
+			if err != nil {
+				s.writeCORS(w, r)
+				writeProjectAccessError(w, err)
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
+func writeProjectAccessError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errProjectPassword) {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+	http.Error(w, "could not load project", http.StatusInternalServerError)
+}
+
+func hasAdminPassword(r *http.Request) bool {
+	password := os.Getenv("CHIRONE_ADMIN_PASSWORD")
+	return password != "" && verifyPassword(r.Header.Get(adminPasswordHeader), hashPassword(password))
 }
 
 type createProjectRequest struct {
@@ -2683,8 +2639,7 @@ func (s *server) handleProjectCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	adminPw := r.Header.Get("X-Chirone-Admin-Password")
-	if adminPw != adminPassword() {
+	if !hasAdminPassword(r) {
 		http.Error(w, "admin password required", http.StatusForbidden)
 		return
 	}
@@ -2701,33 +2656,20 @@ func (s *server) handleProjectCreate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid project name", http.StatusBadRequest)
 		return
 	}
-
-	// Check if project already exists
-	if _, exists, _ := s.hub.getProject(projectID); exists {
-		http.Error(w, "project already exists", http.StatusConflict)
+	if !validProjectPassword(req.Password) {
+		http.Error(w, "use printable ASCII without leading or trailing spaces for project passwords", http.StatusBadRequest)
 		return
 	}
 
-	state, err := newEmptyProjectState(projectID)
+	defer s.lockProjectRequest(projectID, true)()
+	resp, err := s.hub.createProject(projectID, req.Password)
+	if errors.Is(err, errProjectExists) {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, "could not create project", http.StatusInternalServerError)
 		return
-	}
-
-	if req.Password != "" {
-		state.Doc.PasswordHash = hashPassword(req.Password)
-	}
-
-	if err := s.hub.saveProjectToDisk(state.Doc); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	resp := projectMeta{
-		Project:     state.Doc.Project,
-		Version:     state.Doc.Version,
-		UpdatedAt:   state.Doc.UpdatedAt,
-		HasPassword: state.Doc.PasswordHash != "",
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
@@ -2744,10 +2686,7 @@ func (s *server) handleProjectAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	projectID := sanitizeProjectID(r.URL.Query().Get("project"))
-	if projectID == "" {
-		projectID = "default"
-	}
+	projectID := requestProjectID(r)
 
 	defer func() { _ = r.Body.Close() }()
 	var req projectAuthRequest
@@ -2756,18 +2695,15 @@ func (s *server) handleProjectAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	doc, exists, err := s.hub.getProject(projectID)
+	s.hub.mu.Lock()
+	state, err := s.hub.projectStateForAccessLocked(projectID, req.Password)
+	s.hub.mu.Unlock()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeProjectAccessError(w, err)
 		return
 	}
-	if !exists {
+	if state == nil {
 		http.Error(w, "project not found", http.StatusNotFound)
-		return
-	}
-
-	if !verifyPassword(req.Password, doc.PasswordHash) {
-		http.Error(w, "invalid password", http.StatusForbidden)
 		return
 	}
 
@@ -2786,10 +2722,7 @@ func (s *server) handleProjectPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	projectID := sanitizeProjectID(r.URL.Query().Get("project"))
-	if projectID == "" {
-		projectID = "default"
-	}
+	projectID := requestProjectID(r)
 
 	defer func() { _ = r.Body.Close() }()
 	var req projectSetPasswordRequest
@@ -2797,25 +2730,29 @@ func (s *server) handleProjectPassword(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
-
-	doc, exists, err := s.hub.getProject(projectID)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	if !validProjectPassword(req.Password) {
+		http.Error(w, "use printable ASCII without leading or trailing spaces for project passwords", http.StatusBadRequest)
 		return
 	}
-	if !exists {
+
+	oldPassword := r.Header.Get(projectPasswordHeader)
+	if oldPassword == "" {
+		oldPassword = req.OldPassword
+	}
+	defer s.lockProjectRequest(projectID, true)()
+	err := s.hub.setProjectPassword(projectID, oldPassword, req.Password, hasAdminPassword(r))
+	switch {
+	case errors.Is(err, os.ErrNotExist):
 		http.Error(w, "project not found", http.StatusNotFound)
 		return
-	}
-
-	if !verifyPassword(req.OldPassword, doc.PasswordHash) {
+	case errors.Is(err, errAdminPassword):
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	case errors.Is(err, errProjectPassword):
 		http.Error(w, "invalid current password", http.StatusForbidden)
 		return
-	}
-
-	doc.PasswordHash = hashPassword(req.Password)
-	if err := s.hub.saveProjectToDisk(doc); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	case err != nil:
+		http.Error(w, "could not update project password", http.StatusInternalServerError)
 		return
 	}
 
@@ -2887,10 +2824,7 @@ func (s *server) handleProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	projectID := sanitizeProjectID(r.URL.Query().Get("project"))
-	if projectID == "" {
-		projectID = "default"
-	}
+	projectID := requestProjectID(r)
 
 	switch r.Method {
 	case http.MethodGet:
@@ -2916,7 +2850,11 @@ func (s *server) handleProject(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		doc, err := s.hub.updateProject(projectID, req)
+		if req.BaseVersion == nil {
+			http.Error(w, "missing baseVersion", http.StatusBadRequest)
+			return
+		}
+		doc, err := s.hub.replaceProjectSnapshot(projectID, req.ClientID, req.BaseVersion, req.projectSnapshot)
 		if err != nil {
 			var conflictErr *versionConflictError
 			if errors.As(err, &conflictErr) {
@@ -2946,10 +2884,7 @@ func (s *server) handleProjectVersion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	projectID := sanitizeProjectID(r.URL.Query().Get("project"))
-	if projectID == "" {
-		projectID = "default"
-	}
+	projectID := requestProjectID(r)
 
 	doc, ok, err := s.hub.getProject(projectID)
 	if err != nil {
@@ -2981,10 +2916,7 @@ func (s *server) handleRevisions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	projectID := sanitizeProjectID(r.URL.Query().Get("project"))
-	if projectID == "" {
-		projectID = "default"
-	}
+	projectID := requestProjectID(r)
 
 	switch r.Method {
 	case http.MethodGet:
@@ -3035,10 +2967,7 @@ func (s *server) handleRevisionRevert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	projectID := sanitizeProjectID(r.URL.Query().Get("project"))
-	if projectID == "" {
-		projectID = "default"
-	}
+	projectID := requestProjectID(r)
 
 	defer func() {
 		_ = r.Body.Close()
@@ -3070,17 +2999,10 @@ func (s *server) handleGlyph(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	projectID := sanitizeProjectID(r.URL.Query().Get("project"))
-	if projectID == "" {
-		projectID = "default"
-	}
+	projectID := requestProjectID(r)
 
 	switch r.Method {
 	case http.MethodPut:
-		if !s.checkProjectPassword(r, projectID) {
-			http.Error(w, "invalid password", http.StatusForbidden)
-			return
-		}
 		defer func() {
 			_ = r.Body.Close()
 		}()
@@ -3102,10 +3024,6 @@ func (s *server) handleGlyph(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)
 	case http.MethodDelete:
-		if !s.checkProjectPassword(r, projectID) {
-			http.Error(w, "invalid password", http.StatusForbidden)
-			return
-		}
 		defer func() {
 			_ = r.Body.Close()
 		}()
@@ -3245,22 +3163,14 @@ func (s *server) handleFontGlyph(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	projectID := sanitizeProjectID(r.URL.Query().Get("project"))
-	if projectID == "" {
-		projectID = "default"
-	}
-	fontID := strings.TrimSpace(r.URL.Query().Get("font"))
+	projectID := requestProjectID(r)
+	fontID := requestFontID(w, r)
 	if fontID == "" {
-		http.Error(w, "missing font id", http.StatusBadRequest)
 		return
 	}
 
 	switch r.Method {
 	case http.MethodPut:
-		if !s.checkProjectPassword(r, projectID) {
-			http.Error(w, "invalid password", http.StatusForbidden)
-			return
-		}
 		defer func() { _ = r.Body.Close() }()
 		var req updateGlyphRequest
 		if err := decodeRequestBody(w, r, &req); err != nil {
@@ -3275,10 +3185,6 @@ func (s *server) handleFontGlyph(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)
 	case http.MethodDelete:
-		if !s.checkProjectPassword(r, projectID) {
-			http.Error(w, "invalid password", http.StatusForbidden)
-			return
-		}
 		defer func() { _ = r.Body.Close() }()
 		var req deleteGlyphRequest
 		if err := decodeRequestBody(w, r, &req); err != nil {
@@ -3308,13 +3214,9 @@ func (s *server) handleFontGlyphList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	projectID := sanitizeProjectID(r.URL.Query().Get("project"))
-	if projectID == "" {
-		projectID = "default"
-	}
-	fontID := strings.TrimSpace(r.URL.Query().Get("font"))
+	projectID := requestProjectID(r)
+	fontID := requestFontID(w, r)
 	if fontID == "" {
-		http.Error(w, "missing font id", http.StatusBadRequest)
 		return
 	}
 
@@ -3328,6 +3230,19 @@ func (s *server) handleFontGlyphList(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(glyphs)
 }
 
+func requestFontID(w http.ResponseWriter, r *http.Request) string {
+	id := strings.TrimSpace(r.URL.Query().Get("font"))
+	if id == "" {
+		http.Error(w, "missing font id", http.StatusBadRequest)
+		return ""
+	}
+	if id == "." || !filepath.IsLocal(id) || filepath.Base(id) != id {
+		http.Error(w, "invalid font id", http.StatusBadRequest)
+		return ""
+	}
+	return id
+}
+
 func (s *server) handleSyntax(w http.ResponseWriter, r *http.Request) {
 	s.writeCORS(w, r)
 	if r.Method == http.MethodOptions {
@@ -3335,17 +3250,10 @@ func (s *server) handleSyntax(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	projectID := sanitizeProjectID(r.URL.Query().Get("project"))
-	if projectID == "" {
-		projectID = "default"
-	}
+	projectID := requestProjectID(r)
 
 	switch r.Method {
 	case http.MethodPut:
-		if !s.checkProjectPassword(r, projectID) {
-			http.Error(w, "invalid password", http.StatusForbidden)
-			return
-		}
 		defer func() {
 			_ = r.Body.Close()
 		}()
@@ -3403,15 +3311,7 @@ func (s *server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	projectID := sanitizeProjectID(r.URL.Query().Get("project"))
-	if projectID == "" {
-		projectID = "default"
-	}
-
-	if !s.checkProjectPassword(r, projectID) {
-		http.Error(w, "invalid password", http.StatusForbidden)
-		return
-	}
+	projectID := requestProjectID(r)
 
 	defer func() {
 		_ = r.Body.Close()
@@ -3445,15 +3345,7 @@ func (s *server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	projectID := sanitizeProjectID(r.URL.Query().Get("project"))
-	if projectID == "" {
-		projectID = "default"
-	}
-
-	if !s.checkProjectPassword(r, projectID) {
-		http.Error(w, "invalid password", http.StatusForbidden)
-		return
-	}
+	projectID := requestProjectID(r)
 
 	defer func() {
 		_ = r.Body.Close()
@@ -3484,17 +3376,10 @@ func (s *server) handleFont(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	projectID := sanitizeProjectID(r.URL.Query().Get("project"))
-	if projectID == "" {
-		projectID = "default"
-	}
+	projectID := requestProjectID(r)
 
 	switch r.Method {
 	case http.MethodPut:
-		if !s.checkProjectPassword(r, projectID) {
-			http.Error(w, "invalid password", http.StatusForbidden)
-			return
-		}
 		defer func() {
 			_ = r.Body.Close()
 		}()
@@ -3516,10 +3401,6 @@ func (s *server) handleFont(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)
 	case http.MethodDelete:
-		if !s.checkProjectPassword(r, projectID) {
-			http.Error(w, "invalid password", http.StatusForbidden)
-			return
-		}
 		defer func() {
 			_ = r.Body.Close()
 		}()
@@ -3545,7 +3426,6 @@ func (s *server) handleFont(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-
 func (s *server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	s.writeCORS(w, r)
 	if r.Method == http.MethodOptions {
@@ -3557,10 +3437,7 @@ func (s *server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	projectID := sanitizeProjectID(r.URL.Query().Get("project"))
-	if projectID == "" {
-		projectID = "default"
-	}
+	projectID := requestProjectID(r)
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -3568,30 +3445,30 @@ func (s *server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	events := make(chan projectEvent, 32)
+	snapshot, exists, revoked, err := s.hub.subscribe(projectID, r.Header.Get(projectPasswordHeader), events)
+	if err != nil {
+		writeProjectAccessError(w, err)
+		return
+	}
+	defer s.hub.unsubscribe(projectID, events)
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate, no-transform")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
-
-	events := make(chan projectEvent, 32)
-	doc, exists, err := s.hub.subscribe(projectID, events)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	defer func() {
-		s.hub.unsubscribe(projectID, events)
-	}()
 
 	sendEvent := func(evt projectEvent) error {
 		payload, err := json.Marshal(evt)
 		if err != nil {
 			return err
 		}
-		if _, err := fmt.Fprintf(w, "event: %s\n", evt.Type); err != nil {
-			return err
+		select {
+		case <-revoked:
+			return errProjectPassword
+		default:
 		}
-		if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
+		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", evt.Type, payload); err != nil {
 			return err
 		}
 		flusher.Flush()
@@ -3606,7 +3483,8 @@ func (s *server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if exists {
 		if err := sendEvent(projectEvent{
 			Type:            "snapshot",
-			projectDocument: doc,
+			projectDocument: snapshot.projectDocument,
+			projectVersions: &snapshot.projectVersions,
 		}); err != nil {
 			return
 		}
@@ -3619,6 +3497,8 @@ func (s *server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-revoked:
 			return
 		case <-ticker.C:
 			if _, err := fmt.Fprintf(w, ": ping %d\n\n", time.Now().UnixNano()); err != nil {
@@ -3766,21 +3646,21 @@ func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealth)
 	mux.HandleFunc("/api/version", s.handleVersion)
-	mux.HandleFunc("/api/project", s.handleProject)
+	mux.HandleFunc("/api/project", s.projectRoute(s.handleProject))
 	mux.HandleFunc("/api/projects", s.handleProjectList)
 	mux.HandleFunc("/api/project/create", s.handleProjectCreate)
 	mux.HandleFunc("/api/project/auth", s.handleProjectAuth)
 	mux.HandleFunc("/api/project/password", s.handleProjectPassword)
-	mux.HandleFunc("/api/project-version", s.handleProjectVersion)
-	mux.HandleFunc("/api/revisions", s.handleRevisions)
-	mux.HandleFunc("/api/revisions/revert", s.handleRevisionRevert)
-	mux.HandleFunc("/api/glyph", s.handleGlyph)
-	mux.HandleFunc("/api/font-glyph", s.handleFontGlyph)
-	mux.HandleFunc("/api/font-glyphs", s.handleFontGlyphList)
-	mux.HandleFunc("/api/syntax", s.handleSyntax)
-	mux.HandleFunc("/api/metrics", s.handleMetrics)
-	mux.HandleFunc("/api/metadata", s.handleMetadata)
-	mux.HandleFunc("/api/font", s.handleFont)
+	mux.HandleFunc("/api/project-version", s.projectRoute(s.handleProjectVersion))
+	mux.HandleFunc("/api/revisions", s.projectRoute(s.handleRevisions))
+	mux.HandleFunc("/api/revisions/revert", s.projectRoute(s.handleRevisionRevert))
+	mux.HandleFunc("/api/glyph", s.projectRoute(s.handleGlyph))
+	mux.HandleFunc("/api/font-glyph", s.projectRoute(s.handleFontGlyph))
+	mux.HandleFunc("/api/font-glyphs", s.projectRoute(s.handleFontGlyphList))
+	mux.HandleFunc("/api/syntax", s.projectRoute(s.handleSyntax))
+	mux.HandleFunc("/api/metrics", s.projectRoute(s.handleMetrics))
+	mux.HandleFunc("/api/metadata", s.projectRoute(s.handleMetadata))
+	mux.HandleFunc("/api/font", s.projectRoute(s.handleFont))
 	mux.HandleFunc("/api/events", s.handleEvents)
 
 	if s.uiFS != nil {

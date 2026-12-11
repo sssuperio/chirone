@@ -24,19 +24,13 @@
 		detectArchiveFormat
 	} from '$lib/archive';
 	import type { FontDefinition, GlyphInput } from '$lib/types';
-	import {
-		collabConfig,
-		collabStatus,
-		setCollabProject,
-		setCollabServer,
-		canOverrideCollabServer
-	} from '$lib/collab/client';
+	import { collabConfig, collabStatus, setCollabServer } from '$lib/collab/client';
 	import Button from '$lib/ui/button.svelte';
 	import Upload from '$lib/ui/upload.svelte';
 	import { Modal } from 'flowbite-svelte';
 	import { onMount } from 'svelte';
-	import { base } from '$app/paths';
 	import OnboardingWizard from '$lib/partials/onboardingWizard.svelte';
+	import ProjectPicker from '$lib/partials/projectPicker.svelte';
 
 	let onboardingOpen = false;
 
@@ -51,93 +45,19 @@
 	function applyCollabServer() {
 		if (!canApplyCollabServer) return;
 		collabServerInput = setCollabServer(sanitizedCollabServerInput);
-		loadServerProjects();
 	}
 
-	let serverProjects: Array<{
-		project: string;
-		version: number;
-		hasPassword: boolean;
-	}> = [];
-	let projectsLoading = false;
-	let projectsError = '';
-	let showCreateProject = false;
-	let newProjectName = '';
-	let newProjectPassword = '';
-	let adminPasswordInput = '';
-	let creatingProject = false;
-
-	async function loadServerProjects() {
-		projectsLoading = true;
-		projectsError = '';
-		try {
-			const base = $collabConfig.base;
-			const res = await fetch(`${base}/api/projects`, { cache: 'no-store' });
-			if (!res.ok) throw new Error(`HTTP ${res.status}`);
-			const data = await res.json();
-			serverProjects = data.projects ?? [];
-		} catch (e) {
-			projectsError = e instanceof Error ? e.message : String(e);
-		} finally {
-			projectsLoading = false;
-		}
-	}
-
-	async function switchToServerProject(id: string) {
-		setCollabProject(id);
+	function handleProjectSelection(event: CustomEvent<{ project: string; created: boolean }>) {
+		const { project, created } = event.detail;
 		projectInfo.set({
 			...$projectInfo,
-			name: id,
+			name: project,
 			updatedAt: new Date().toISOString()
 		});
-		// Bootstrap will apply the correct server state atomically via
-		// applyRemoteSnapshot. Do not push defaults here — that would
-		// overwrite server data before bootstrap loads it.
-	}
-
-	async function createServerProject() {
-		if (!newProjectName.trim()) return;
-		creatingProject = true;
-		try {
-			const base = $collabConfig.base;
-			const res = await fetch(`${base}/api/project/create`, {
-				method: 'POST',
-				headers: {
-					'Content-Type': 'application/json',
-					'X-Chirone-Admin-Password': adminPasswordInput
-				},
-				body: JSON.stringify({
-					project: newProjectName.trim(),
-					password: newProjectPassword || undefined
-				})
-			});
-			if (!res.ok) {
-				const text = await res.text();
-				throw new Error(text || `HTTP ${res.status}`);
-			}
-			showCreateProject = false;
-			const createdName = newProjectName.trim();
-			newProjectName = '';
-			newProjectPassword = '';
-			adminPasswordInput = '';
-			// Switch to the newly created project
-			setCollabProject(createdName);
-			projectInfo.set({
-				...$projectInfo,
-				name: createdName,
-				updatedAt: new Date().toISOString()
-			});
-			loadServerProjects();
-			onboardingOpen = true;
-		} catch (e) {
-			projectsError = e instanceof Error ? e.message : String(e);
-		} finally {
-			creatingProject = false;
-		}
+		if (created) onboardingOpen = true;
 	}
 
 	onMount(() => {
-		if ($collabConfig.enabled) loadServerProjects();
 		// Auto-open wizard for empty projects
 		const projectKey = $collabConfig.enabled ? $collabStatus.project : $projectInfo.name;
 		const flagKey = `onboarding-shown-${projectKey}`;
@@ -422,64 +342,11 @@
 					<span class="rounded bg-slate-200 px-2 py-0.5 font-mono text-xs">
 						{$collabStatus.project}
 					</span>
-					<Button on:click={loadServerProjects}>
-						{projectsLoading ? '...' : 'Aggiorna'}
-					</Button>
-					<Button on:click={() => (showCreateProject = !showCreateProject)}>
-						{showCreateProject ? 'Annulla' : '+ Nuovo'}
-					</Button>
 				</div>
 
-				{#if showCreateProject}
-					<div class="space-y-2 rounded bg-slate-50 p-3 font-mono">
-						<p class="text-xs text-slate-600">Crea nuovo progetto (password admin richiesta)</p>
-						<input
-							class="w-full border border-slate-400 px-3 py-2 text-sm"
-							placeholder="Nome progetto"
-							bind:value={newProjectName}
-						/>
-						<input
-							class="w-full border border-slate-400 px-3 py-2 text-sm"
-							type="password"
-							placeholder="Password admin"
-							bind:value={adminPasswordInput}
-						/>
-						<input
-							class="w-full border border-slate-400 px-3 py-2 text-sm"
-							type="password"
-							placeholder="Password progetto (opzionale)"
-							bind:value={newProjectPassword}
-						/>
-						<Button
-							disabled={!newProjectName.trim() || !adminPasswordInput || creatingProject}
-							on:click={createServerProject}
-						>
-							{creatingProject ? 'Creazione...' : 'Crea progetto'}
-						</Button>
-					</div>
-				{/if}
-
-				{#if projectsError}
-					<p class="font-mono text-xs text-red-600">{projectsError}</p>
-				{/if}
-
-				{#if serverProjects.length > 1}
-					<div class="flex flex-wrap gap-1">
-						{#each serverProjects as p (p.project)}
-							<button
-								class="rounded px-2 py-1 font-mono text-xs hover:bg-slate-200 {$collabStatus.project ===
-								p.project
-									? 'bg-slate-300 font-semibold'
-									: 'bg-slate-100'}"
-								on:click={() => switchToServerProject(p.project)}
-							>
-								{p.project}
-								{#if p.hasPassword}
-									🔒{/if}
-							</button>
-						{/each}
-					</div>
-				{/if}
+				{#key $collabConfig.base}
+					<ProjectPicker on:select={handleProjectSelection} />
+				{/key}
 			</div>
 		{/if}
 

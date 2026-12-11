@@ -11,6 +11,7 @@ services:
     image: '${IMAGE:-chirone}:${TAG:-latest}'
     environment:
       - PORT=${PORT:-8080}
+      - CHIRONE_ADMIN_PASSWORD=${CHIRONE_ADMIN_PASSWORD:-}
     ports:
       - '${PORT:-8080}:${PORT:-8080}'
     volumes:

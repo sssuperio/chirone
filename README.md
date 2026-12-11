@@ -86,6 +86,11 @@ or with Task:
 task collab:server
 ```
 
+Set `CHIRONE_ADMIN_PASSWORD` in the server environment to enable creating shared projects.
+If unset, creation is disabled; existing projects still sync.
+Use HTTPS outside localhost: clients send project passwords in an HTTP header.
+Use printable ASCII for passwords, without leading or trailing spaces.
+
 Set frontend env vars (`.env`, see `.env.example`):
 
 ```bash
