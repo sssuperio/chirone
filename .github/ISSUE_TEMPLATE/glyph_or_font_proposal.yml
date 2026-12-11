@@ -1,0 +1,41 @@
+name: Glyph or Font Proposal
+description: Propose a new glyph, character set, or font-related feature
+title: 'glyph: '
+labels: ['glyphs', 'needs triage']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Whether it's a single glyph idea or an entire script, we'd love to hear it.
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: What glyph(s), character set, or typographic feature do you want?
+      placeholder: |
+        e.g. Add support for Devanagari conjuncts, or a parametric serif constructor.
+    validations:
+      required: true
+
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Why this?
+      description: What use case, script, or design tradition does this serve?
+
+  - type: textarea
+    id: references
+    attributes:
+      label: References or sketches
+      description: Links, images, Unicode ranges, sketches — anything that helps explain.
+
+  - type: checkboxes
+    id: type
+    attributes:
+      label: Type
+      options:
+        - label: New script / character set
+        - label: New glyph construction tool
+        - label: Parametric or generative glyph behavior
+        - label: Import / export format

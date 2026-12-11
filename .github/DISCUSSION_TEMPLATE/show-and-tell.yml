@@ -1,0 +1,19 @@
+labels: ['show and tell']
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What did you make?
+      description: Describe what you created with Chirone and how you did it.
+    validations:
+      required: true
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots or exports
+      description: Drag in images, font exports, or links.
+  - type: textarea
+    id: process
+    attributes:
+      label: Process
+      description: Any tips, surprises, or workarounds worth sharing?
